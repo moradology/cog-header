@@ -582,14 +582,14 @@ impl IfdMeta {
     /// Tile linear index in `tile_offsets` / `tile_byte_counts`.
     /// For `Chunky`, `band` is ignored (all bands live in the same tile).
     /// For `Planar`, `band` is 0-based (`0..samples_per_pixel`).
+    ///
+    /// Coordinates are not bounds-checked. Arithmetic is checked: if the index overflows `usize`
+    /// this returns `usize::MAX`, which never addresses a real tile, instead of wrapping onto an
+    /// unrelated one. Prefer [`Self::checked_tile_index`] or [`Self::tile`].
     #[inline(always)]
     pub fn tile_index(&self, tx: u32, ty: u32, band: u16) -> usize {
-        let per_plane = (self.tiles_across as usize) * (self.tiles_down as usize);
-        let xy = (ty as usize) * (self.tiles_across as usize) + (tx as usize);
-        match self.layout.planar_config {
-            PlanarConfig::Chunky => xy,
-            PlanarConfig::Planar => (band as usize) * per_plane + xy,
-        }
+        self.unchecked_bounds_tile_index(tx, ty, band)
+            .unwrap_or(usize::MAX)
     }
 
     /// Locate the byte range of tile `(tx, ty, band)` in the TIFF stream.
@@ -614,7 +614,9 @@ impl IfdMeta {
         if tx >= self.tiles_across || ty >= self.tiles_down || band >= self.samples_per_pixel {
             return Err(out_of_range());
         }
-        let idx = self.tile_index(tx, ty, band);
+        let idx = self
+            .checked_tile_index(tx, ty, band)
+            .ok_or_else(out_of_range)?;
         let count = *self.tile_byte_counts.get(idx).ok_or_else(out_of_range)?;
         let offset = *self.tile_offsets.get(idx).ok_or_else(out_of_range)?;
         if count == 0 {
@@ -624,10 +626,23 @@ impl IfdMeta {
         }
     }
 
-    /// Checked linear tile index in `tile_offsets` / `tile_byte_counts`, returning `None` if
-    /// intermediate `usize` arithmetic overflows (e.g. large planar grids on 32-bit targets).
+    /// Checked linear tile index in `tile_offsets` / `tile_byte_counts`.
+    ///
+    /// Returns `None` when `tx`, `ty`, or `band` is outside the tile grid / band count, or when
+    /// the index arithmetic would overflow `usize` (e.g. large planar grids on 32-bit targets).
+    /// The returned index is not guaranteed to be in bounds of `tile_offsets` for hand-built
+    /// [`IfdMeta`] values; use [`Self::tile`] for a fully validated lookup.
     #[inline]
-    fn checked_tile_index(&self, tx: u32, ty: u32, band: u16) -> Option<usize> {
+    pub fn checked_tile_index(&self, tx: u32, ty: u32, band: u16) -> Option<usize> {
+        if tx >= self.tiles_across || ty >= self.tiles_down || band >= self.samples_per_pixel {
+            return None;
+        }
+        self.unchecked_bounds_tile_index(tx, ty, band)
+    }
+
+    /// Linear tile index with checked arithmetic but no coordinate bounds check.
+    #[inline]
+    fn unchecked_bounds_tile_index(&self, tx: u32, ty: u32, band: u16) -> Option<usize> {
         let tiles_across = usize::try_from(self.tiles_across).ok()?;
         let tiles_down = usize::try_from(self.tiles_down).ok()?;
         let tx = usize::try_from(tx).ok()?;
@@ -649,9 +664,6 @@ impl IfdMeta {
     /// for a half-open [`Range<u64>`].
     #[inline(always)]
     pub fn tile_byte_range(&self, tx: u32, ty: u32, band: u16) -> Option<(u64, u32)> {
-        if tx >= self.tiles_across || ty >= self.tiles_down || band >= self.samples_per_pixel {
-            return None;
-        }
         let idx = self.checked_tile_index(tx, ty, band)?;
         let count = *self.tile_byte_counts.get(idx)?;
         if count == 0 {
@@ -808,9 +820,21 @@ impl CogIndex {
             .filter(|&gcs| gcs != 0 && gcs != USER_DEFINED)
     }
 
+    /// Full-resolution (first) image IFD.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ifds` is empty. Indices returned by this crate's parsers are never empty, but
+    /// `ifds` is a public field; use [`Self::try_full_res`] for hand-built or mutated indices.
     #[inline(always)]
     pub fn full_res(&self) -> &IfdMeta {
         &self.ifds[0]
+    }
+
+    /// Full-resolution (first) image IFD, or `None` if `ifds` is empty.
+    #[inline(always)]
+    pub fn try_full_res(&self) -> Option<&IfdMeta> {
+        self.ifds.first()
     }
 
     /// Resolve the `f64` scale factor for 0-based `band`, using [`Self::scales_f64`] as the

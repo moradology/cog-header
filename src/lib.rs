@@ -73,7 +73,7 @@ pub mod tags;
 pub mod types;
 
 pub use geo::{Affine2D, GcpFit, GcpPoly, GeoKeys, RpcCoeffs, fit_gcps};
-pub use parser::gtg::{GridIfd, parse_grid_ifds};
+pub use parser::gtg::{GridIfd, GridLimits, parse_grid_ifds, parse_grid_ifds_with_limits};
 pub use parser::{
     SparseParseResult, parse_cog, parse_cog_sparse, parse_cog_sparse_batch, parse_gdal_nodata,
     read_nodata_tag, read_nodata_tag_at,

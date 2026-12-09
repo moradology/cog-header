@@ -574,7 +574,12 @@ pub enum SparseParseResult {
 /// (for example `"-9999"` or `"nan"`) must be preserved verbatim rather than re-formatted from
 /// [`CogIndex::nodata`].
 pub fn read_nodata_tag(bytes: &[u8], index: &CogIndex) -> Result<Option<String>, TiffError> {
-    read_nodata_tag_at(bytes, index.byte_order, index.main_ifd_offset, index.is_bigtiff)
+    read_nodata_tag_at(
+        bytes,
+        index.byte_order,
+        index.main_ifd_offset,
+        index.is_bigtiff,
+    )
 }
 
 /// Like [`read_nodata_tag`], for callers that kept only the file's byte order, main IFD offset,
@@ -663,10 +668,18 @@ struct CogParseState {
     rpc: Option<Box<crate::geo::RpcCoeffs>>,
     total_meta_bytes: usize,
     parsed_tag_bytes: usize,
+    /// Byte budget applied independently to `total_meta_bytes` and `parsed_tag_bytes`.
+    meta_limit: usize,
 }
 
 impl CogParseState {
     fn new() -> Self {
+        Self::with_budget(MAX_COG_METADATA_BYTES, 0, 0)
+    }
+
+    /// State that continues charging against an existing budget (e.g. across GTG grids), so the
+    /// limit bounds the aggregate of every index built from one traversal.
+    fn with_budget(meta_limit: usize, parsed_tag_bytes: usize, total_meta_bytes: usize) -> Self {
         Self {
             ifds: Vec::with_capacity(8),
             ifd_offsets: Vec::with_capacity(8),
@@ -679,8 +692,9 @@ impl CogParseState {
             base_gcp_poly: None,
             georef: Georef::Affine,
             rpc: None,
-            total_meta_bytes: 0,
-            parsed_tag_bytes: 0,
+            total_meta_bytes,
+            parsed_tag_bytes,
+            meta_limit,
         }
     }
 
@@ -690,9 +704,9 @@ impl CogParseState {
             .and_then(|n| n.checked_mul(out_elem_bytes))
             .ok_or(TiffError::Corrupt("TIFF tag array size overflow"))?;
         self.parsed_tag_bytes = self.parsed_tag_bytes.saturating_add(bytes);
-        if self.parsed_tag_bytes > MAX_COG_METADATA_BYTES {
+        if self.parsed_tag_bytes > self.meta_limit {
             return Err(TiffError::Corrupt(
-                "cumulative TIFF tag parsing exceeds 64 MiB limit",
+                "cumulative TIFF tag parsing exceeds metadata budget (default 64 MiB limit)",
             ));
         }
         Ok(())
@@ -700,9 +714,9 @@ impl CogParseState {
 
     fn charge_meta_bytes(&mut self, bytes: usize) -> Result<(), TiffError> {
         self.total_meta_bytes = self.total_meta_bytes.saturating_add(bytes);
-        if self.total_meta_bytes > MAX_COG_METADATA_BYTES {
+        if self.total_meta_bytes > self.meta_limit {
             return Err(TiffError::Corrupt(
-                "cumulative TIFF IFD metadata exceeds 64 MiB limit",
+                "cumulative TIFF IFD metadata exceeds metadata budget (default 64 MiB limit)",
             ));
         }
         Ok(())

@@ -1,4 +1,4 @@
-use super::parse_grid_ifds;
+use super::{GridLimits, parse_grid_ifds, parse_grid_ifds_with_limits};
 use crate::fixture_gtg::{GtgGridSpec, build_gtg};
 use crate::types::TiffError;
 
@@ -65,4 +65,114 @@ fn short_prefix_asks_for_more_bytes() {
         parse_grid_ifds(&bytes[..40]),
         Err(TiffError::NeedMoreBytes { .. })
     ));
+}
+
+/// Classic little-endian TIFF: an `n_ifds`-long chain of minimal 2x2 strip IFDs. Every IFD's
+/// `GDAL_METADATA` points at the *same* `payload_len`-byte ASCII payload, and the first IFD
+/// optionally carries a `SubIFDs` tag of type LONG claiming `sub_ifd_count` children whose
+/// offsets live at `sub_ifd_offsets_at` (possibly past EOF).
+fn shared_payload_tiff(n_ifds: u32, payload_len: u32, sub_ifds: Option<(u32, u32)>) -> Vec<u8> {
+    let mut b = b"II*\0".to_vec();
+    let payload_at = 8u32;
+    let strip_at = payload_at + payload_len;
+    let first_ifd = strip_at + 4;
+    b.extend_from_slice(&first_ifd.to_le_bytes());
+    b.extend(std::iter::repeat_n(b'A', payload_len as usize - 1));
+    b.push(0);
+    b.extend_from_slice(&[0u8; 4]);
+    let base: [(u16, u16, u32, u32); 8] = [
+        (256, 3, 1, 2),
+        (257, 3, 1, 2),
+        (258, 3, 1, 8),
+        (259, 3, 1, 1),
+        (262, 3, 1, 1),
+        (273, 4, 1, strip_at),
+        (278, 3, 1, 2),
+        (279, 4, 1, 4),
+    ];
+    for i in 0..n_ifds {
+        let mut entries = base.to_vec();
+        if i == 0
+            && let Some((count, at)) = sub_ifds
+        {
+            entries.push((330, 4, count, at));
+        }
+        entries.push((42112, 2, payload_len, payload_at));
+        let ifd_len = 2 + 12 * entries.len() as u32 + 4;
+        let here = b.len() as u32;
+        let next = if i + 1 < n_ifds { here + ifd_len } else { 0 };
+        b.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, count, val) in entries {
+            b.extend_from_slice(&tag.to_le_bytes());
+            b.extend_from_slice(&ty.to_le_bytes());
+            b.extend_from_slice(&count.to_le_bytes());
+            b.extend_from_slice(&val.to_le_bytes());
+        }
+        b.extend_from_slice(&next.to_le_bytes());
+    }
+    b
+}
+
+#[test]
+fn shared_payload_fixture_parses_under_default_limits() {
+    let bytes = shared_payload_tiff(3, 64, None);
+    let grids = parse_grid_ifds(&bytes).unwrap();
+    assert_eq!(grids.len(), 3);
+    assert!(
+        grids
+            .iter()
+            .all(|g| g.gdal_metadata.as_ref().unwrap().len() == 63)
+    );
+}
+
+#[test]
+fn metadata_budget_spans_all_grids_with_small_limit() {
+    // 20 IFDs x one shared 4 KiB payload: each grid alone fits a 16 KiB budget, the
+    // aggregate does not.
+    let bytes = shared_payload_tiff(20, 4096, None);
+    let limits = GridLimits::new(4096, 16 * 1024);
+    assert!(parse_grid_ifds_with_limits(&shared_payload_tiff(2, 4096, None), limits).is_ok());
+    let err = parse_grid_ifds_with_limits(&bytes, limits).unwrap_err();
+    assert!(
+        matches!(err, TiffError::Corrupt(msg) if msg.contains("metadata budget")),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn metadata_budget_spans_all_grids_with_default_limit() {
+    // 80 IFDs share one 1 MiB GDAL_METADATA payload (~1 MiB file); before the shared budget,
+    // each grid was charged against a fresh 64 MiB and ~160 MiB was decoded and retained.
+    let bytes = shared_payload_tiff(80, 1 << 20, None);
+    assert!(bytes.len() < (1 << 20) + 16 * 1024);
+    let err = parse_grid_ifds(&bytes).unwrap_err();
+    assert!(
+        matches!(err, TiffError::Corrupt(msg) if msg.contains("64 MiB limit")),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn huge_sub_ifd_fan_out_is_rejected_before_materializing() {
+    // One SubIFDs tag claiming 4,000,000 LONG offsets that are not even present in the
+    // buffer: the count alone exceeds the traversal limit, so no read (and no
+    // NeedMoreBytes) happens.
+    let bytes = shared_payload_tiff(1, 16, Some((4_000_000, 0x7fff_0000)));
+    let err = parse_grid_ifds(&bytes).unwrap_err();
+    assert!(
+        matches!(err, TiffError::Corrupt("too many grid IFDs")),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn sub_ifd_fan_out_counts_visited_and_pending_against_small_limit() {
+    // 3 chained IFDs; the first claims 3 SubIFDs (zero offsets). visited(1) + pending
+    // chain(1) + claimed(3) = 5 > 4.
+    let bytes = shared_payload_tiff(3, 16, Some((3, 8)));
+    let err = parse_grid_ifds_with_limits(&bytes, GridLimits::new(4, 1 << 20)).unwrap_err();
+    assert!(
+        matches!(err, TiffError::Corrupt("too many grid IFDs")),
+        "got {err:?}"
+    );
 }

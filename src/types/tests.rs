@@ -259,3 +259,46 @@ fn tile_byte_range_checked_handles_valid_sparse_and_overflow() {
     wasm_overflow_grid.tiles_down = 65_536;
     assert_eq!(wasm_overflow_grid.tile_byte_range_checked(0, 0, 1), None);
 }
+
+#[test]
+fn tile_index_overflow_saturates_instead_of_wrapping() {
+    // Hand-built (hostile) grid whose planar index overflows usize on every target.
+    let mut ifd = sample_ifd(PlanarConfig::Planar, 2, vec![10; 8], vec![4; 8]);
+    ifd.tiles_across = u32::MAX;
+    ifd.tiles_down = u32::MAX;
+    ifd.samples_per_pixel = u16::MAX;
+    let (tx, ty, band) = (u32::MAX - 1, u32::MAX - 1, u16::MAX - 1);
+    assert_eq!(ifd.tile_index(tx, ty, band), usize::MAX);
+    assert_eq!(ifd.checked_tile_index(tx, ty, band), None);
+    assert!(matches!(
+        ifd.tile(tx, ty, band),
+        Err(TiffError::TileOutOfRange { .. })
+    ));
+    assert_eq!(ifd.tile_byte_range(tx, ty, band), None);
+}
+
+#[test]
+fn checked_tile_index_rejects_out_of_range_coordinates() {
+    let ifd = sample_ifd(PlanarConfig::Planar, 2, (0..8).collect(), vec![4; 8]);
+    // 512x512 with 256x256 tiles: 2x2 grid, 2 planes.
+    assert_eq!(ifd.checked_tile_index(1, 1, 1), Some(7));
+    assert_eq!(ifd.tile_index(1, 1, 1), 7);
+    assert_eq!(ifd.checked_tile_index(2, 0, 0), None);
+    assert_eq!(ifd.checked_tile_index(0, 2, 0), None);
+    assert_eq!(ifd.checked_tile_index(0, 0, 2), None);
+}
+
+#[test]
+fn try_full_res_is_none_for_empty_index() {
+    let empty = crate::fixture::CogIndexBuilder::from_ifds(Vec::new()).build();
+    assert!(empty.try_full_res().is_none());
+    let one = crate::fixture::CogIndexBuilder::from_ifds(vec![sample_ifd(
+        PlanarConfig::Chunky,
+        1,
+        vec![0; 4],
+        vec![1; 4],
+    )])
+    .build();
+    assert_eq!(one.try_full_res().map(|i| i.width), Some(512));
+    assert!(std::ptr::eq(one.try_full_res().unwrap(), one.full_res()));
+}

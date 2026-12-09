@@ -1474,7 +1474,10 @@ fn parse_single_ifd(
 fn read_nodata_tag_returns_raw_text_or_none() {
     let with = build_minimal_tiff_with_tags(1, Some("-9999"));
     let idx = parse_cog(&with).unwrap();
-    assert_eq!(read_nodata_tag(&with, &idx).unwrap().as_deref(), Some("-9999"));
+    assert_eq!(
+        read_nodata_tag(&with, &idx).unwrap().as_deref(),
+        Some("-9999")
+    );
     assert_eq!(
         read_nodata_tag_at(&with, idx.byte_order, idx.main_ifd_offset, idx.is_bigtiff)
             .unwrap()
