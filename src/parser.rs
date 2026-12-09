@@ -574,11 +574,22 @@ pub enum SparseParseResult {
 /// (for example `"-9999"` or `"nan"`) must be preserved verbatim rather than re-formatted from
 /// [`CogIndex::nodata`].
 pub fn read_nodata_tag(bytes: &[u8], index: &CogIndex) -> Result<Option<String>, TiffError> {
+    read_nodata_tag_at(bytes, index.byte_order, index.main_ifd_offset, index.is_bigtiff)
+}
+
+/// Like [`read_nodata_tag`], for callers that kept only the file's byte order, main IFD offset,
+/// and BigTIFF flag (the [`CogIndex`] fields of the same names) rather than the whole index.
+pub fn read_nodata_tag_at(
+    bytes: &[u8],
+    byte_order: ByteOrder,
+    main_ifd_offset: u64,
+    is_bigtiff: bool,
+) -> Result<Option<String>, TiffError> {
     let reader = Reader {
         backing: Backing::Contiguous(bytes),
-        bo: index.byte_order,
+        bo: byte_order,
     };
-    let (entries, _) = parse_ifd_entries(&reader, index.main_ifd_offset, index.is_bigtiff)?;
+    let (entries, _) = parse_ifd_entries(&reader, main_ifd_offset, is_bigtiff)?;
     entries
         .iter()
         .find(|entry| entry.tag == TAG_GDAL_NODATA)
