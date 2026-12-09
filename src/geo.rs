@@ -3,16 +3,25 @@
 //!
 //! Self-contained and dependency-free; no projection math beyond affine/polynomial warps.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
+
 /// 2D affine transform mapping `(col, row)` -> `(x, y)` in source CRS:
 /// `x = a * col + b * row + c`
 /// `y = d * col + e * row + f`
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Affine2D {
+    /// Column coefficient of `x` (pixel width for north-up grids).
     pub a: f64,
+    /// Row coefficient of `x` (row rotation).
     pub b: f64,
+    /// `x` of the top-left pixel corner.
     pub c: f64,
+    /// Column coefficient of `y` (column rotation).
     pub d: f64,
+    /// Row coefficient of `y` (negative pixel height for north-up grids).
     pub e: f64,
+    /// `y` of the top-left pixel corner.
     pub f: f64,
 }
 
@@ -44,6 +53,7 @@ impl Affine2D {
         [self.c, self.a, self.b, self.f, self.d, self.e]
     }
 
+    /// Apply the transform to pixel `(col, row)`, returning `(x, y)`.
     #[inline(always)]
     pub fn forward(&self, col: f64, row: f64) -> (f64, f64) {
         (
@@ -52,6 +62,7 @@ impl Affine2D {
         )
     }
 
+    /// Inverse transform, or `None` if any coefficient is non-finite or the matrix is singular.
     pub fn invert(&self) -> Option<Self> {
         if !self.a.is_finite()
             || !self.b.is_finite()
@@ -85,6 +96,7 @@ impl Affine2D {
         Some(Self { a, b, c, d, e, f })
     }
 
+    /// `true` when there is no rotation or shear (`b == 0 && d == 0`).
     #[inline(always)]
     pub fn is_axis_aligned(&self) -> bool {
         self.b == 0.0 && self.d == 0.0
@@ -158,32 +170,50 @@ impl Affine2D {
     }
 }
 
+/// Decoded GeoTIFF GeoKey directory (tags 34735 / 34736 / 34737). Field names follow the GeoKey names; `None` means absent.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GeoKeys {
+    /// GTModelTypeGeoKey (1024): 1 projected, 2 geographic, 3 geocentric.
     pub model_type: Option<u16>,
+    /// GTRasterTypeGeoKey (1025): 1 PixelIsArea, 2 PixelIsPoint.
     pub raster_type: Option<u16>,
+    /// GeographicTypeGeoKey (2048): geographic CRS EPSG code.
     pub geographic_type: Option<u16>,
     /// VerticalGeoKey (4096), including the 3D geographic CRS for ellipsoidal height.
     pub vertical_type: Option<u16>,
     /// VerticalUnitsGeoKey (4099): 9001 metre, 9002 foot, 9003 US survey foot.
     pub vertical_units: Option<u16>,
+    /// ProjectedCSTypeGeoKey (3072): projected CRS EPSG code; `32767` is user-defined.
     pub projected_cs_type: Option<u16>,
     /// ProjectionGeoKey (3074); `32767` is user-defined.
     pub projection_code: Option<u16>,
+    /// ProjCoordTransGeoKey (3075): coordinate transformation method.
     pub proj_coord_trans: Option<u16>,
+    /// ProjLinearUnitsGeoKey (3076): linear unit code (9001 metre).
     pub proj_linear_units: Option<u16>,
+    /// GeogSemiMajorAxisGeoKey (2057).
     pub semi_major_axis: Option<f64>,
     /// GeogSemiMinorAxisGeoKey (2058).
     pub semi_minor_axis: Option<f64>,
+    /// GeogInvFlatteningGeoKey (2059).
     pub inv_flattening: Option<f64>,
+    /// ProjStdParallel1GeoKey (3078).
     pub std_parallel_1: Option<f64>,
+    /// ProjStdParallel2GeoKey (3079).
     pub std_parallel_2: Option<f64>,
+    /// ProjNatOriginLongGeoKey (3080).
     pub nat_origin_long: Option<f64>,
+    /// ProjNatOriginLatGeoKey (3081).
     pub nat_origin_lat: Option<f64>,
+    /// ProjFalseEastingGeoKey (3082).
     pub false_easting: Option<f64>,
+    /// ProjFalseNorthingGeoKey (3083).
     pub false_northing: Option<f64>,
+    /// ProjCenterLongGeoKey (3088).
     pub center_long: Option<f64>,
+    /// ProjCenterLatGeoKey (3089).
     pub center_lat: Option<f64>,
+    /// ProjScaleAtNatOriginGeoKey (3092).
     pub scale_at_nat_origin: Option<f64>,
     /// GeogGeodeticDatumGeoKey (2050).
     pub geodetic_datum: Option<u16>,
@@ -197,12 +227,15 @@ pub struct GeoKeys {
     pub ellipsoid: Option<u16>,
     /// ProjFalseOriginLongGeoKey (3084) and ProjFalseOriginLatGeoKey (3085).
     pub false_origin_long: Option<f64>,
+    /// ProjFalseOriginLatGeoKey (3085).
     pub false_origin_lat: Option<f64>,
     /// ProjFalseOriginEastingGeoKey (3086) and ProjFalseOriginNorthingGeoKey (3087).
     pub false_origin_easting: Option<f64>,
+    /// ProjFalseOriginNorthingGeoKey (3087).
     pub false_origin_northing: Option<f64>,
     /// ProjCenterEastingGeoKey (3090) and ProjCenterNorthingGeoKey (3091).
     pub center_easting: Option<f64>,
+    /// ProjCenterNorthingGeoKey (3091).
     pub center_northing: Option<f64>,
     /// ProjScaleAtCenterGeoKey (3093).
     pub scale_at_center: Option<f64>,
@@ -230,20 +263,33 @@ const AFFINE_RESIDUAL_THRESHOLD_PX: f64 = 0.05;
 /// `1, u, v, u^2, u*v, v^2, u^3, u^2*v, u*v^2, v^3`
 #[derive(Debug, Clone, PartialEq)]
 pub struct GcpPoly {
+    /// Polynomial order (1, 2, or 3).
     pub order: u8,
     // Forward: pixel (col, row) -> CRS (x, y)
+    /// Forward fit: mean of pixel column used for normalization.
     pub u_mean: f64,
+    /// Forward fit: scale of pixel column used for normalization.
     pub u_scale: f64,
+    /// Forward fit: mean of pixel row used for normalization.
     pub v_mean: f64,
+    /// Forward fit: scale of pixel row used for normalization.
     pub v_scale: f64,
+    /// Forward coefficients producing CRS `x`.
     pub fwd_x: [f64; 10],
+    /// Forward coefficients producing CRS `y`.
     pub fwd_y: [f64; 10],
     // Inverse: CRS (x, y) -> pixel (col, row)
+    /// Inverse fit: mean of CRS `x` used for normalization.
     pub x_mean: f64,
+    /// Inverse fit: scale of CRS `x` used for normalization.
     pub x_scale: f64,
+    /// Inverse fit: mean of CRS `y` used for normalization.
     pub y_mean: f64,
+    /// Inverse fit: scale of CRS `y` used for normalization.
     pub y_scale: f64,
+    /// Inverse coefficients producing pixel column.
     pub inv_c: [f64; 10],
+    /// Inverse coefficients producing pixel row.
     pub inv_r: [f64; 10],
 }
 
@@ -351,7 +397,7 @@ impl GcpPoly {
             let col = pixel.0 + (yv * dx - xv * dy) / det * self.u_scale;
             let row = pixel.1 + (xu * dy - yu * dx) / det * self.v_scale;
             let next = self.pixel_to_crs(col, row);
-            if (x - next.0).hypot(y - next.1) < dx.hypot(dy) {
+            if crate::math::hypot(x - next.0, y - next.1) < crate::math::hypot(dx, dy) {
                 pixel = (col, row);
                 projected = next;
             } else {
@@ -522,7 +568,7 @@ pub fn fit_gcps(tiepoints: &[f64], pixel_is_point: bool) -> Option<GcpFit> {
     let mut affine_max_err = 0.0f64;
     for &(col, row, x, y) in &fwd_pts {
         let (pc, pr) = inv_affine.forward(x, y);
-        affine_max_err = affine_max_err.max((pc - col).hypot(pr - row));
+        affine_max_err = affine_max_err.max(crate::math::hypot(pc - col, pr - row));
     }
 
     if affine_max_err < AFFINE_RESIDUAL_THRESHOLD_PX || n_gcps < 6 {
@@ -557,7 +603,7 @@ pub fn fit_gcps(tiepoints: &[f64], pixel_is_point: bool) -> Option<GcpFit> {
             let mut poly_max_err = 0.0f64;
             for &(col, row, x, y) in &fwd_pts {
                 let (pc, pr) = poly.crs_to_pixel(x, y);
-                poly_max_err = poly_max_err.max((pc - col).hypot(pr - row));
+                poly_max_err = poly_max_err.max(crate::math::hypot(pc - col, pr - row));
             }
             if poly_max_err < affine_max_err {
                 return Some(GcpFit {
@@ -583,22 +629,39 @@ pub fn fit_gcps(tiepoints: &[f64], pixel_is_point: bool) -> Option<GcpFit> {
 /// `(0, 0)` unless `pixel_is_area` is `true` (GDAL `RPC_PIXEL_IS_AREA=YES`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RpcCoeffs {
+    /// `ERR_BIAS`: RMS bias error in metres (`-1.0` when unknown).
     pub err_bias: f64,
+    /// `ERR_RAND`: RMS random error in metres (`-1.0` when unknown).
     pub err_rand: f64,
+    /// `LINE_OFF`: line offset.
     pub line_off: f64,
+    /// `SAMP_OFF`: sample offset.
     pub samp_off: f64,
+    /// `LAT_OFF`: latitude offset (degrees).
     pub lat_off: f64,
+    /// `LONG_OFF`: longitude offset (degrees).
     pub long_off: f64,
+    /// `HEIGHT_OFF`: height offset (metres).
     pub height_off: f64,
+    /// `LINE_SCALE`: line scale.
     pub line_scale: f64,
+    /// `SAMP_SCALE`: sample scale.
     pub samp_scale: f64,
+    /// `LAT_SCALE`: latitude scale.
     pub lat_scale: f64,
+    /// `LONG_SCALE`: longitude scale.
     pub long_scale: f64,
+    /// `HEIGHT_SCALE`: height scale.
     pub height_scale: f64,
+    /// `LINE_NUM_COEFF_1..20`.
     pub line_num_coeff: [f64; 20],
+    /// `LINE_DEN_COEFF_1..20`.
     pub line_den_coeff: [f64; 20],
+    /// `SAMP_NUM_COEFF_1..20`.
     pub samp_num_coeff: [f64; 20],
+    /// `SAMP_DEN_COEFF_1..20`.
     pub samp_den_coeff: [f64; 20],
+    /// GDAL `RPC_PIXEL_IS_AREA=YES`: image coordinates refer to pixel corners, not centres.
     pub pixel_is_area: bool,
 }
 
@@ -695,6 +758,9 @@ impl RpcCoeffs {
     /// Nominal full-resolution ground sample distance `(rx_deg, ry_deg)` in degrees/pixel.
     pub fn nominal_deg_per_px(&self) -> Option<(f64, f64)> {
         let aff = self.nominal_tangent_affine()?;
-        Some((aff.a.hypot(aff.d), aff.b.hypot(aff.e)))
+        Some((
+            crate::math::hypot(aff.a, aff.d),
+            crate::math::hypot(aff.b, aff.e),
+        ))
     }
 }

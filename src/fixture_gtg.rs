@@ -4,6 +4,9 @@
 //! after, the layout `cdn.proj.org` grids use, so range readers fetch the header once and
 //! then only the blocks they touch. Bands are Float32, uncompressed, `PlanarConfiguration=2`.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
+
 /// One grid image; `children` become its `SubIFDs` (tag 330).
 #[derive(Debug, Clone)]
 pub(crate) struct GtgGridSpec {

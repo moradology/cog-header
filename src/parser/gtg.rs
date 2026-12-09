@@ -4,6 +4,9 @@
 //! Unlike [`super::parse_cog`], nothing here treats later IFDs as overviews: each grid keeps
 //! its own geotransform, GeoKeys, and `GDAL_METADATA`, and nesting is reported via `parent`.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
+
 use super::{
     Backing, CogParseState, MAX_COG_METADATA_BYTES, decode_ifd_tags, finalize_cog_index,
     finalize_single_ifd, parse_ifd_entries, parse_tiff_header,

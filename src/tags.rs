@@ -3,6 +3,9 @@
 //! Exposed publicly so downstream crates (such as GeoTIFF writers, inspectors, and embedders)
 //! can reference standard tag and field-type IDs by name instead of magic numbers.
 
+#[allow(unused_imports)]
+use crate::prelude::*;
+
 // ---------------------------------------------------------------------------
 // Baseline & Extension TIFF Tag IDs
 // ---------------------------------------------------------------------------
@@ -71,9 +74,9 @@ pub const TAG_GEO_KEY_DIRECTORY: u16 = 34735;
 pub const TAG_GEO_DOUBLE_PARAMS: u16 = 34736;
 /// `GeoAsciiParamsTag` (tag 34737): ASCII parameter values referenced by GeoKeys.
 pub const TAG_GEO_ASCII_PARAMS: u16 = 34737;
-/// `GDAL_METADATA` (tag 42112): XML metadata items (scale, offset, descriptions, RPC, etc.).
 /// `SubIFDs` (tag 330): offsets of child IFDs (PROJ GTG subgrids, #789).
 pub const TAG_SUB_IFDS: u16 = 330;
+/// `GDAL_METADATA` (tag 42112): XML metadata items (scale, offset, descriptions, RPC, etc.).
 pub const TAG_GDAL_METADATA: u16 = 42112;
 /// `GDAL_NODATA` (tag 42113): ASCII representation of the nodata value.
 pub const TAG_GDAL_NODATA: u16 = 42113;

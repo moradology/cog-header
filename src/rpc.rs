@@ -3,6 +3,9 @@
 //!
 //! Plain data [`RpcCoeffs`] (with validation and tangent-affine math) lives in [`crate::geo`].
 
+#[allow(unused_imports)]
+use crate::prelude::*;
+
 pub use crate::geo::RpcCoeffs;
 
 /// Validate an [`RpcCoeffs`] struct (delegates to [`RpcCoeffs::is_valid`]).
@@ -56,6 +59,7 @@ fn parse_coeff_20(s: &str) -> Option<[f64; 20]> {
     (count == 20).then_some(out)
 }
 
+/// Parse a GDAL-style boolean flag: `yes`, `true` (case-insensitive) or `1` are `true`.
 pub fn parse_bool_flag(s: &str) -> bool {
     let t = s.trim();
     t.eq_ignore_ascii_case("yes") || t.eq_ignore_ascii_case("true") || t == "1"

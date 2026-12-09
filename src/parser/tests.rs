@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::types::{TileLocation, YCbCrParams};
 
 #[test]
@@ -1426,9 +1428,9 @@ fn abbreviated_jpeg_tables_retained_bytes_match_metadata_budget_accounting_1698(
 
     let idx = parse_cog(&buf).expect("parse abbreviated JPEG TIFF");
     let ifd = idx.full_res();
-    let expected_retained = std::mem::size_of::<u64>() // 1 tile offset
-        + std::mem::size_of::<u32>() // 1 tile byte count
-        + 2 * std::mem::size_of::<u16>() // extra_samples in IfdMeta + BlockLayout
+    let expected_retained = core::mem::size_of::<u64>() // 1 tile offset
+        + core::mem::size_of::<u32>() // 1 tile byte count
+        + 2 * core::mem::size_of::<u16>() // extra_samples in IfdMeta + BlockLayout
         + 2 * fake_tables.len(); // jpeg_tables in IfdMeta + BlockLayout
     assert_eq!(ifd.retained_meta_bytes(), expected_retained);
     assert_eq!(ifd.jpeg_tables.as_deref(), Some(fake_tables.as_slice()));

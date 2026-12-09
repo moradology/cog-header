@@ -2,7 +2,7 @@
 
 **Zero-unsafe, sans-IO parser for Classic TIFF, BigTIFF, and Cloud Optimized GeoTIFF (COG) headers.** Reads IFDs, overviews, internal masks, GeoKeys, GCPs, GDAL metadata XML, PROJ GeoTIFF grids (`gtg`), and RPC00B (tag 50844 and `.RPB` sidecars), and tells you the exact byte range of every tile. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-Only dependency is `thiserror`. `#![forbid(unsafe_code)]`, builds for `wasm32-unknown-unknown`. Not yet published to crates.io.
+Dependencies are `thiserror` and `libm` (float math, used only without `std`). `unsafe_code` is forbidden. `no_std + alloc` with the default `std` feature disabled; builds for `wasm32-unknown-unknown`; MSRV 1.88. Not yet published to crates.io.
 
 ## Why it exists
 

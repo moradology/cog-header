@@ -1,7 +1,10 @@
 //! Parsed metadata types ([`CogIndex`], [`IfdMeta`], ...), the [`TiffError`] taxonomy, and the
 //! small layout vocabulary ([`SampleType`], [`Compression`], [`Predictor`], ...) they reference.
 
-use std::ops::Range;
+#[allow(unused_imports)]
+use crate::prelude::*;
+
+use core::ops::Range;
 
 use thiserror::Error;
 
@@ -28,54 +31,97 @@ const fn byte_range(offset: u64, len: u64) -> Option<Range<u64>> {
     }
 }
 
+/// Errors returned while parsing TIFF / BigTIFF / COG metadata or locating tiles.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum TiffError {
+    /// The contiguous buffer ends before the metadata does; retry with a longer prefix.
     #[error(
         "truncated or need more bytes: required offset {required} exceeds available {available}"
     )]
-    NeedMoreBytes { required: u64, available: u64 },
+    NeedMoreBytes {
+        /// Byte offset (exclusive end) the parser needed.
+        required: u64,
+        /// Bytes available in the contiguous buffer.
+        available: u64,
+    },
+    /// A sparse parse needs this byte range fetched before it can continue.
     #[error("need byte range [{offset}..{end}) to parse TIFF metadata")]
-    NeedRange { offset: u64, end: u64 },
+    NeedRange {
+        /// Inclusive start of the missing byte range.
+        offset: u64,
+        /// Exclusive end of the missing byte range.
+        end: u64,
+    },
+    /// The first bytes are not a Classic TIFF or BigTIFF header.
     #[error("invalid TIFF header magic or byte order")]
     InvalidHeader,
+    /// `SampleFormat` / `BitsPerSample` combination not supported.
     #[error(
         "unsupported sample format: this parser supports u1, u4, u8, i8, u12, u16, i16, u32, i32, u64, i64, f16, f32, f64, got format={format}, bits={bits}"
     )]
-    UnsupportedSampleFormat { format: u16, bits: u16 },
+    UnsupportedSampleFormat {
+        /// `SampleFormat` tag (339) value.
+        format: u16,
+        /// `BitsPerSample` tag (258) value.
+        bits: u16,
+    },
+    /// `Compression` tag (259) value not recognized.
     #[error("unsupported compression code: {0}")]
     UnsupportedCompression(u16),
+    /// `Predictor` tag (317) value not recognized.
     #[error("unsupported predictor code: {0}")]
     UnsupportedPredictor(u16),
+    /// Predictor is not valid for the sample type.
     #[error(
         "unsupported TIFF predictor {predictor} ({predictor_name}) for sample type {sample_type}"
     )]
     UnsupportedPredictorForSampleType {
+        /// `Predictor` tag (317) value.
         predictor: u16,
+        /// Human-readable predictor name.
         predictor_name: &'static str,
+        /// Human-readable sample type label.
         sample_type: &'static str,
     },
+    /// `PhotometricInterpretation` not supported.
     #[error("unsupported photometric interpretation: {name} (code {code})")]
-    UnsupportedPhotometric { code: u16, name: &'static str },
+    UnsupportedPhotometric {
+        /// `PhotometricInterpretation` tag (262) value.
+        code: u16,
+        /// Human-readable photometric name.
+        name: &'static str,
+    },
+    /// Image is neither tiled nor stripped.
     #[error("TIFF is not tiled (missing TileWidth/TileLength/TileOffsets)")]
     NotTiled,
+    /// No affine georeferencing tags were found.
     #[error("missing georeferencing tags (ModelPixelScale/Tiepoint or ModelTransformation)")]
     MissingGeoTransform,
+    /// File is georeferenced only by this many GCPs, which is unsupported here.
     #[error(
         "file is georeferenced by {0} ground control points (GCPs), which is not supported yet"
     )]
     UnsupportedGcpGeoreferencing(usize),
+    /// Structurally invalid or hostile input, or a resource limit was exceeded.
     #[error("corrupt TIFF structure: {0}")]
     Corrupt(&'static str),
+    /// Tile coordinates or band are outside the IFD's tile grid.
     #[error(
         "tile coordinates out of range: tx={tx} (across={tiles_across}), ty={ty} (down={tiles_down}), band={band} (bands={bands})"
     )]
     TileOutOfRange {
+        /// Requested tile column.
         tx: u32,
+        /// Requested tile row.
         ty: u32,
+        /// Requested 0-based band.
         band: u16,
+        /// Tiles per row in the IFD.
         tiles_across: u32,
+        /// Tiles per column in the IFD.
         tiles_down: u32,
+        /// Samples per pixel in the IFD.
         bands: u16,
     },
 }
@@ -126,7 +172,12 @@ pub const fn photometric_name(code: u16) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TileLocation {
     /// Tile has stored compressed bytes at `[offset .. offset + len)`.
-    Data { offset: u64, len: u32 },
+    Data {
+        /// Absolute byte offset of the tile in the file.
+        offset: u64,
+        /// Stored (compressed) byte length.
+        len: u32,
+    },
     /// Tile coordinates are valid, but the tile is sparse (`byte_count == 0`, all nodata).
     Sparse,
 }
@@ -239,26 +290,40 @@ impl SampleType {
     }
 }
 
+/// TIFF byte order from the header (`II` little-endian, `MM` big-endian).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ByteOrder {
+    /// `II`: little-endian.
     Little,
+    /// `MM`: big-endian.
     Big,
 }
 
 /// Raster block compression scheme (TIFF Tag 259).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Compression {
+    /// Uncompressed (1).
     #[default]
     None,
+    /// LZW (5).
     Lzw,
+    /// JPEG (7).
     Jpeg,
+    /// Deflate / zlib (8 or 32946).
     Deflate,
+    /// PackBits (32773).
     PackBits,
+    /// Zstandard (50000).
     Zstd,
+    /// WebP (50001).
     Webp,
+    /// JPEG XL (50002).
     Jxl,
+    /// LERC (34887) without an additional codec.
     Lerc,
+    /// LERC (34887) wrapped in Deflate.
     LercDeflate,
+    /// LERC (34887) wrapped in Zstandard.
     LercZstd,
 }
 
@@ -283,9 +348,12 @@ impl Compression {
 /// Mathematical predictor applied before compression / undone after decompression (TIFF Tag 317).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Predictor {
+    /// No predictor (1).
     #[default]
     None,
+    /// Horizontal integer differencing (2).
     HorizontalInt,
+    /// Floating-point byte-shuffled differencing (3).
     FloatingPoint,
 }
 
@@ -407,13 +475,21 @@ impl Default for YCbCrParams {
 /// variants. Built once per IFD at parse time and borrowed with zero per-block copies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockLayout {
+    /// Block width in pixels (image width for stripped layouts).
     pub tile_width: u32,
+    /// Block height in pixels (`RowsPerStrip` for stripped layouts).
     pub tile_height: u32,
+    /// Sample data type.
     pub sample_type: SampleType,
+    /// Bands per pixel (`SamplesPerPixel`, tag 277).
     pub samples_per_pixel: u16,
+    /// Chunky (interleaved) or planar band layout (tag 284).
     pub planar_config: PlanarConfig,
+    /// Block compression (tag 259).
     pub compression: Compression,
+    /// Predictor (tag 317).
     pub predictor: Predictor,
+    /// File byte order.
     pub byte_order: ByteOrder,
     /// `PhotometricInterpretation` tag (262): 1=MinIsBlack, 2=RGB, 6=YCbCr, etc.
     pub photometric: u16,
@@ -429,13 +505,18 @@ pub struct BlockLayout {
 }
 
 /// Self-contained block layout parameters for an internal transparency mask block
-/// (`NewSubfileType & 4 != 0`), borrowed by [`crate::decode_mask_tile`].
+/// (`NewSubfileType & 4 != 0`), borrowed by a mask-tile decoder (e.g. cogzilla's `decode_mask_tile`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaskBlockLayout {
+    /// Block width in pixels (image width for stripped layouts).
     pub tile_width: u32,
+    /// Block height in pixels (`RowsPerStrip` for stripped layouts).
     pub tile_height: u32,
+    /// Bits per sample (tag 258).
     pub bits_per_sample: u16,
+    /// Block compression (tag 259).
     pub compression: Compression,
+    /// Predictor (tag 317).
     pub predictor: Predictor,
 }
 
@@ -443,23 +524,36 @@ pub struct MaskBlockLayout {
 /// e.g. GDAL's 1-bit or 8-bit `GDAL_TIFF_INTERNAL_MASK` paired with JPEG/YCbCr COGs.
 #[derive(Debug, Clone)]
 pub struct MaskIfdMeta {
+    /// Image width in pixels.
     pub width: u32,
+    /// Image height in pixels.
     pub height: u32,
+    /// Block width in pixels (image width for stripped layouts).
     pub tile_width: u32,
+    /// Block height in pixels (`RowsPerStrip` for stripped layouts).
     pub tile_height: u32,
+    /// Number of block columns.
     pub tiles_across: u32,
+    /// Number of block rows (per plane).
     pub tiles_down: u32,
+    /// Bits per sample (tag 258).
     pub bits_per_sample: u16,
+    /// Block compression (tag 259).
     pub compression: Compression,
+    /// Predictor (tag 317).
     pub predictor: Predictor,
+    /// True if strip-organized rather than tiled.
     pub is_stripped: bool,
     /// Prebuilt codec layout borrowed by a mask-tile decoder with zero per-block copy.
     pub layout: MaskBlockLayout,
+    /// Block byte offsets (`TileOffsets` / `StripOffsets`).
     pub tile_offsets: Box<[u64]>,
+    /// Block byte counts (`TileByteCounts` / `StripByteCounts`); `0` means sparse.
     pub tile_byte_counts: Box<[u32]>,
 }
 
 impl MaskIfdMeta {
+    /// Actual row count stored in mask block `mask_idx` (shorter for the final strip).
     #[inline(always)]
     pub fn block_height(&self, mask_idx: usize) -> u32 {
         if !self.is_stripped || self.tiles_across == 0 {
@@ -498,16 +592,27 @@ impl MaskIfdMeta {
 /// Compact metadata for a single IFD (full resolution or overview) of a COG.
 #[derive(Debug, Clone)]
 pub struct IfdMeta {
+    /// Image width in pixels.
     pub width: u32,
+    /// Image height in pixels.
     pub height: u32,
+    /// Block width in pixels (image width for stripped layouts).
     pub tile_width: u32,
+    /// Block height in pixels (`RowsPerStrip` for stripped layouts).
     pub tile_height: u32,
+    /// Number of block columns.
     pub tiles_across: u32,
+    /// Number of block rows (per plane).
     pub tiles_down: u32,
+    /// Sample data type.
     pub sample_type: SampleType,
+    /// Bands per pixel (`SamplesPerPixel`, tag 277).
     pub samples_per_pixel: u16,
+    /// Chunky (interleaved) or planar band layout (tag 284).
     pub planar_config: PlanarConfig,
+    /// Block compression (tag 259).
     pub compression: Compression,
+    /// Predictor (tag 317).
     pub predictor: Predictor,
     /// PhotometricInterpretation tag (262): 1=MinIsBlack, 2=RGB, 6=YCbCr, etc.
     pub photometric: u16,
@@ -521,7 +626,9 @@ pub struct IfdMeta {
     pub is_stripped: bool,
     /// Prebuilt codec layout borrowed by a tile decoder with zero per-block copy.
     pub layout: BlockLayout,
+    /// Pixel `(col, row)` to CRS `(x, y)` transform for this IFD.
     pub pixel_to_crs: Affine2D,
+    /// Inverse of [`Self::pixel_to_crs`].
     pub crs_to_pixel: Affine2D,
     /// Optional order 2–3 polynomial warp for nonlinear GCP-georeferenced files.
     /// Always `None` on normal geotransform COGs and affine-exact GCP files (zero hot-path overhead).
@@ -541,22 +648,22 @@ impl IfdMeta {
     pub fn retained_meta_bytes(&self) -> usize {
         self.tile_offsets
             .len()
-            .saturating_mul(std::mem::size_of::<u64>())
+            .saturating_mul(core::mem::size_of::<u64>())
             .saturating_add(
                 self.tile_byte_counts
                     .len()
-                    .saturating_mul(std::mem::size_of::<u32>()),
+                    .saturating_mul(core::mem::size_of::<u32>()),
             )
             .saturating_add(
                 self.extra_samples
                     .len()
-                    .saturating_mul(std::mem::size_of::<u16>()),
+                    .saturating_mul(core::mem::size_of::<u16>()),
             )
             .saturating_add(
                 self.layout
                     .extra_samples
                     .len()
-                    .saturating_mul(std::mem::size_of::<u16>()),
+                    .saturating_mul(core::mem::size_of::<u16>()),
             )
             .saturating_add(self.jpeg_tables.as_ref().map_or(0, |b| b.len()))
             .saturating_add(self.layout.jpeg_tables.as_ref().map_or(0, |b| b.len()))
@@ -685,8 +792,12 @@ impl IfdMeta {
     /// Resolution magnitude in CRS units per pixel `(abs(scale_x), abs(scale_y))`.
     #[inline(always)]
     pub fn pixel_resolution(&self) -> (f64, f64) {
-        let rx = (self.pixel_to_crs.a.powi(2) + self.pixel_to_crs.d.powi(2)).sqrt();
-        let ry = (self.pixel_to_crs.b.powi(2) + self.pixel_to_crs.e.powi(2)).sqrt();
+        let rx = crate::math::sqrt(
+            self.pixel_to_crs.a * self.pixel_to_crs.a + self.pixel_to_crs.d * self.pixel_to_crs.d,
+        );
+        let ry = crate::math::sqrt(
+            self.pixel_to_crs.b * self.pixel_to_crs.b + self.pixel_to_crs.e * self.pixel_to_crs.e,
+        );
         (rx, ry)
     }
 
@@ -714,14 +825,18 @@ impl IfdMeta {
 /// Source of the primary image's georeferencing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Georef {
+    /// Affine geotransform (ModelPixelScale/Tiepoint or ModelTransformation).
     Affine,
     /// Maximum pixel residual of the ground control point fit.
     Gcp {
+        /// Maximum pixel residual of the fit.
         residual_px: f64,
     },
+    /// Only an RPC00B camera model is available.
     RpcOnly,
     /// Whether RPC metadata was present but could not georeference the image.
     None {
+        /// `true` when RPC metadata was present but unusable.
         rpc_unusable: bool,
     },
 }
@@ -729,8 +844,11 @@ pub enum Georef {
 /// Complete parsed metadata index for a single Cloud Optimized GeoTIFF (COG).
 #[derive(Debug, Clone)]
 pub struct CogIndex {
+    /// File byte order from the header.
     pub byte_order: ByteOrder,
+    /// `true` for BigTIFF (magic 43).
     pub is_bigtiff: bool,
+    /// Source of the primary image's georeferencing.
     pub georef: Georef,
     /// Parsed & validated RPC00B rational polynomial camera model (from Tag 50844, Tag 42112,
     /// `.RPB` sidecar, or STAC `rpc:*` fallback).
@@ -766,25 +884,30 @@ pub struct CogIndex {
     pub band_descriptions: Vec<String>,
     /// Optional embedded TIFF palette (Tag 320 `ColorMap`) as RGBA entries `[r, g, b, 255]`.
     pub color_map: Option<Vec<[u8; 4]>>,
+    /// Decoded GeoKey directory of the main IFD.
     pub geo_keys: GeoKeys,
     /// IFDs sorted from highest resolution (index 0) to lowest resolution overview. Shared via
     /// `Arc` so cloning the index does not copy the tile tables.
-    pub ifds: std::sync::Arc<[IfdMeta]>,
+    pub ifds: alloc::sync::Arc<[IfdMeta]>,
 }
 
 impl CogIndex {
+    /// Source of the primary image's georeferencing.
     pub fn georef(&self) -> Georef {
         self.georef
     }
 
+    /// `true` unless the georeference is [`Georef::None`].
     pub fn is_georeferenced(&self) -> bool {
         !matches!(self.georef, Georef::None { .. })
     }
 
+    /// `true` for affine or GCP georeferencing (a pixel-to-CRS transform exists).
     pub fn has_geo_transform(&self) -> bool {
         matches!(self.georef, Georef::Affine | Georef::Gcp { .. })
     }
 
+    /// Maximum GCP fit residual in pixels when georeferenced by GCPs.
     pub fn gcp_residual_px(&self) -> Option<f64> {
         match self.georef {
             Georef::Gcp { residual_px } => Some(residual_px),
@@ -792,6 +915,7 @@ impl CogIndex {
         }
     }
 
+    /// `true` when RPC metadata was present but could not georeference the image.
     pub fn has_unusable_rpc(&self) -> bool {
         matches!(self.georef, Georef::None { rpc_unusable: true })
     }

@@ -3,7 +3,10 @@
 //! Handles band scale/offset/description/metadata items in the default domain as well as
 //! `domain="RPC"` rational polynomial coefficient items and `RPC_PIXEL_IS_AREA`.
 
-use std::borrow::Cow;
+#[allow(unused_imports)]
+use crate::prelude::*;
+
+use alloc::borrow::Cow;
 
 /// Decode a single XML entity reference (the substring between `&` and `;`).
 fn decode_xml_entity(entity: &str) -> Option<char> {

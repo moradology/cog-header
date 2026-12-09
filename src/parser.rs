@@ -1,5 +1,7 @@
 use crate::gdal_meta::{extract_gdal_rpc_items, parse_gdal_metadata};
 use crate::geo::Affine2D;
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::tags::*;
 use crate::types::{
     BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, Georef, IfdMeta, MaskBlockLayout,
@@ -323,7 +325,7 @@ impl TagEntry {
             .checked_mul(wire_sz)
             .filter(|&b| b <= MAX_TAG_ARRAY_BYTES)
             .ok_or(TiffError::Corrupt("TIFF array size overflow"))?;
-        let out_elem_sz = std::mem::size_of::<T>() as u64;
+        let out_elem_sz = core::mem::size_of::<T>() as u64;
         if self
             .count
             .checked_mul(out_elem_sz)
@@ -563,7 +565,9 @@ pub fn parse_cog(bytes: &[u8]) -> Result<CogIndex, TiffError> {
 /// pass so remote callers can fetch them in a single parallel/coalesced HTTP wave.
 #[derive(Debug)]
 pub enum SparseParseResult {
+    /// Every needed byte was resident; the index is complete.
     Complete(Box<CogIndex>),
+    /// Fetch these half-open `(start, end)` byte ranges, add them to the chunks, and call again.
     NeedsRanges(Vec<(u64, u64)>),
 }
 
@@ -607,6 +611,10 @@ pub fn parse_cog_sparse_batch(chunks: &[(u64, Vec<u8>)]) -> Result<SparseParseRe
     parse_cog_inner(Backing::Sparse(chunks), true)
 }
 
+/// Sparse sans-IO parser over `(offset, bytes)` chunks.
+///
+/// Returns [`TiffError::NeedRange`] for the first missing range; see [`parse_cog_sparse_batch`]
+/// to collect all currently knowable missing ranges per round.
 pub fn parse_cog_sparse(chunks: &[(u64, Vec<u8>)]) -> Result<CogIndex, TiffError> {
     parse_cog_with_backing(Backing::Sparse(chunks))
 }
@@ -1815,7 +1823,7 @@ fn finalize_cog_index(
         paired[1..].sort_by(|(a, _), (b, _)| {
             let ra = a.pixel_resolution().0;
             let rb = b.pixel_resolution().0;
-            ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+            ra.partial_cmp(&rb).unwrap_or(core::cmp::Ordering::Equal)
         });
     }
     let (mut ifds, ifd_offsets): (Vec<IfdMeta>, Vec<u64>) = paired.into_iter().unzip();

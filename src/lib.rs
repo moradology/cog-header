@@ -53,11 +53,34 @@
 //! # Ok::<(), TiffError>(())
 //! ```
 
-#![forbid(unsafe_code)]
-#![warn(missing_debug_implementations)]
-#![warn(unreachable_pub)]
+//!
+//! # Cargo features
+//!
+//! - `std` (default): implements `std::error::Error` for [`TiffError`] (via `thiserror/std`)
+//!   and uses `std` float intrinsics. Without it the crate is `no_std + alloc`
+//!   (`core::error::Error` is still implemented) and float math comes from `libm`.
+
+#![no_std]
 #![allow(clippy::needless_range_loop)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
+
+#[macro_use]
+extern crate alloc;
+#[cfg(any(feature = "std", test))]
+extern crate std;
+
+/// `alloc` items that `std`'s prelude would otherwise provide.
+mod prelude {
+    #[allow(unused_imports)]
+    pub(crate) use alloc::{
+        borrow::ToOwned,
+        boxed::Box,
+        string::{String, ToString},
+        vec::Vec,
+    };
+}
+
+mod math;
 
 #[cfg(test)]
 #[allow(dead_code)]
@@ -67,6 +90,7 @@ mod fixture;
 mod fixture_gtg;
 mod gdal_meta;
 pub mod geo;
+/// TIFF / BigTIFF header and IFD parsing (contiguous and sparse), plus GTG multi-grid traversal.
 pub mod parser;
 pub mod rpc;
 pub mod tags;

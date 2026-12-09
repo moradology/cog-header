@@ -1,5 +1,7 @@
 use super::{GridLimits, parse_grid_ifds, parse_grid_ifds_with_limits};
 use crate::fixture_gtg::{GtgGridSpec, build_gtg};
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::types::TiffError;
 
 fn grid(w: u32, h: u32, west: f64, north: f64, res: f64) -> GtgGridSpec {

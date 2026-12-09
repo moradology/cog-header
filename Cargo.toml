@@ -8,10 +8,24 @@ repository = "https://github.com/moradology/cog-header"
 description = "Zero-unsafe, sans-IO, codec-free Classic TIFF / BigTIFF / Cloud Optimized GeoTIFF header and IFD parser with GeoKeys, GCPs, RPC00B and GDAL metadata"
 readme = "README.md"
 keywords = ["geotiff", "cog", "tiff", "bigtiff", "gis"]
-categories = ["science::geo", "parsing"]
+categories = ["science::geo", "parsing", "no-std"]
+include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
+
+[features]
+default = ["std"]
+## `std::error::Error` impl for `TiffError` and std float intrinsics. Without it the crate is
+## `no_std + alloc` and float math falls back to `libm`.
+std = ["thiserror/std"]
 
 [dependencies]
-thiserror = "2"
+thiserror = { version = "2", default-features = false }
+libm = "0.2"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints.rust]
 unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"

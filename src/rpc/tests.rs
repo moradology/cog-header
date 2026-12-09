@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)]
+use crate::prelude::*;
 
 fn sample_rpc00b() -> RpcCoeffs {
     let mut line_num = [0.0; 20];

@@ -1,5 +1,8 @@
 //! Synthetic TIFF fixtures for unit tests (writer-free: raw little-endian IFD builders).
 
+#[allow(unused_imports)]
+use crate::prelude::*;
+
 use crate::geo::Affine2D;
 use crate::types::{
     BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, Georef, IfdMeta, PlanarConfig,
