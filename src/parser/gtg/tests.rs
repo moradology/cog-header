@@ -178,3 +178,15 @@ fn sub_ifd_fan_out_counts_visited_and_pending_against_small_limit() {
         "got {err:?}"
     );
 }
+
+#[test]
+fn sub_ifd_offsets_are_charged_before_decoding() {
+    // 100 claimed SubIFD offsets (800 decoded bytes) against a 64-byte budget, with the
+    // offsets past EOF: the budget must trip before any read is attempted.
+    let bytes = shared_payload_tiff(1, 16, Some((100, 0x7fff_0000)));
+    let err = parse_grid_ifds_with_limits(&bytes, GridLimits::new(4096, 64)).unwrap_err();
+    assert!(
+        matches!(err, TiffError::Corrupt(msg) if msg.contains("metadata budget")),
+        "got {err:?}"
+    );
+}

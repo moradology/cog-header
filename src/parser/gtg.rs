@@ -108,6 +108,11 @@ pub fn parse_grid_ifds_with_limits(
         if chain && next != 0 {
             stack.push((next, parent, true));
         }
+        let mut state = CogParseState::with_budget(
+            limits.max_metadata_bytes,
+            parsed_tag_bytes,
+            total_meta_bytes,
+        );
         let sub_ifds: Vec<u64> = match entries.iter().find(|e| e.tag == TAG_SUB_IFDS) {
             Some(e) => {
                 // Bound visited + pending before materializing or enqueuing any child.
@@ -120,15 +125,12 @@ pub fn parse_grid_ifds_with_limits(
                 {
                     return Err(TiffError::Corrupt("too many grid IFDs"));
                 }
+                // The decoded offsets count against the byte budget before they are read.
+                state.charge_tag(e.count, core::mem::size_of::<u64>())?;
                 e.read_typed_vec::<u64>(&reader)?
             }
             None => Vec::new(),
         };
-        let mut state = CogParseState::with_budget(
-            limits.max_metadata_bytes,
-            parsed_tag_bytes,
-            total_meta_bytes,
-        );
         let raw = decode_ifd_tags(&reader, &entries, &mut state, true, None)?;
         if raw.subfile_type & 5 != 0 {
             parsed_tag_bytes = state.parsed_tag_bytes;
