@@ -105,7 +105,13 @@ def nested(bo, big):
     return bytes(t.buf)
 
 
+# Fixed-size control prefix the fuzz targets strip (by hand, not via Arbitrary) before the TIFF.
+PREFIX_LEN = {"grid_ifd_graph": 3, "sparse_equivalence": 17}
+
+
 def write(target, name, prefix, body):
+    assert len(prefix) == PREFIX_LEN[target], f"{target}: prefix is {len(prefix)} bytes"
+    assert body[:2] in (b"II", b"MM"), "seed body must start with the TIFF byte-order mark"
     d = os.path.join(HERE, "seeds", target)
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, name), "wb") as f:

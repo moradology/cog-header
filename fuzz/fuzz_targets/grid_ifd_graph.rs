@@ -9,7 +9,6 @@
 //! - every `parent` points at an earlier grid.
 #![no_main]
 
-use arbitrary::Arbitrary;
 use cog_header::{GridLimits, parse_grid_ifds, parse_grid_ifds_with_limits};
 use libfuzzer_sys::fuzz_target;
 
@@ -18,22 +17,38 @@ const PER_BAND_BYTES: usize = 2 * core::mem::size_of::<f32>()
     + core::mem::size_of::<Vec<(String, String)>>()
     + core::mem::size_of::<String>();
 
-#[derive(Debug, Arbitrary)]
-struct Input {
+/// Wire layout: `max_grid_ifds` (u8), `budget` (u16 LE), then the TIFF bytes verbatim. Parsed by
+/// hand rather than through `Arbitrary`: its `Vec<u8>` impl interleaves a continuation flag
+/// before every element, which would destroy the `II`/`MM` header of every checked-in seed.
+struct Input<'a> {
     /// `max_grid_ifds = 1 + max_grid_ifds % 64`.
     max_grid_ifds: u8,
     /// `max_metadata_bytes = budget * 64` bytes (0 .. ~4 MiB).
     budget: u16,
     /// TIFF bytes (rest of the input).
-    file: Vec<u8>,
+    file: &'a [u8],
 }
 
-fuzz_target!(|input: Input| {
+impl<'a> Input<'a> {
+    fn parse(data: &'a [u8]) -> Option<Self> {
+        let (head, file) = data.split_at_checked(3)?;
+        Some(Self {
+            max_grid_ifds: head[0],
+            budget: u16::from_le_bytes([head[1], head[2]]),
+            file,
+        })
+    }
+}
+
+fuzz_target!(|data: &[u8]| {
+    let Some(input) = Input::parse(data) else {
+        return;
+    };
     let limits = GridLimits::new(
         1 + usize::from(input.max_grid_ifds % 64),
         usize::from(input.budget) * 64,
     );
-    if let Ok(grids) = parse_grid_ifds_with_limits(&input.file, limits) {
+    if let Ok(grids) = parse_grid_ifds_with_limits(input.file, limits) {
         assert!(
             grids.len() <= limits.max_grid_ifds,
             "{} grids exceed limit {}",
@@ -68,5 +83,5 @@ fuzz_target!(|input: Input| {
         }
     }
     // Default limits must also terminate without panicking.
-    let _ = parse_grid_ifds(&input.file);
+    let _ = parse_grid_ifds(input.file);
 });

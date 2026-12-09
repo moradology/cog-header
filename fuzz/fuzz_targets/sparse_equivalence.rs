@@ -12,20 +12,40 @@
 //! parser cannot know the physical file size, so that is not a failure.
 #![no_main]
 
-use arbitrary::Arbitrary;
 use cog_header::{CogIndex, SparseParseResult, TiffError, parse_cog, parse_cog_sparse_batch};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_ROUNDS: usize = 4096;
 
-#[derive(Debug, Arbitrary)]
-struct Input {
+/// Wire layout: `n_ranges` (u8), four `(start, len)` u16 LE pairs, then the file bytes verbatim.
+/// Parsed by hand rather than through `Arbitrary`: its `Vec<u8>` impl interleaves a continuation
+/// flag before every element, which would destroy the `II`/`MM` header of every checked-in seed.
+struct Input<'a> {
     /// Number of `initial_ranges` used (`% 5`).
     n_ranges: u8,
     /// `(start, len)` ranges pre-fetched before the first round (clamped to the file).
     initial_ranges: [(u16, u16); 4],
     /// The immutable file (rest of the input).
-    file: Vec<u8>,
+    file: &'a [u8],
+}
+
+impl<'a> Input<'a> {
+    fn parse(data: &'a [u8]) -> Option<Self> {
+        let (head, file) = data.split_at_checked(17)?;
+        let mut initial_ranges = [(0u16, 0u16); 4];
+        for (i, r) in initial_ranges.iter_mut().enumerate() {
+            let at = 1 + 4 * i;
+            *r = (
+                u16::from_le_bytes([head[at], head[at + 1]]),
+                u16::from_le_bytes([head[at + 2], head[at + 3]]),
+            );
+        }
+        Some(Self {
+            n_ranges: head[0],
+            initial_ranges,
+            file,
+        })
+    }
 }
 
 /// The `(offset, bytes)` chunks handed to the parser. The sparse backing serves a read only
@@ -101,8 +121,11 @@ fn assert_equivalent(sparse: &CogIndex, full: &CogIndex) {
     }
 }
 
-fuzz_target!(|input: Input| {
-    let file = &input.file[..];
+fuzz_target!(|data: &[u8]| {
+    let Some(input) = Input::parse(data) else {
+        return;
+    };
+    let file = input.file;
     let mut fetcher = Fetcher::new(file);
     for &(start, len) in input
         .initial_ranges
