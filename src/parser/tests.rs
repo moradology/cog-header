@@ -1469,3 +1469,14 @@ fn parse_single_ifd(
     let raw = decode_ifd_tags(r, entries, state, state.ifds.is_empty(), None)?;
     finalize_single_ifd(r.bo, current_ifd_offset, raw, state)
 }
+
+#[test]
+fn read_nodata_tag_returns_raw_text_or_none() {
+    let with = build_minimal_tiff_with_tags(1, Some("-9999"));
+    let idx = parse_cog(&with).unwrap();
+    assert_eq!(read_nodata_tag(&with, &idx).unwrap().as_deref(), Some("-9999"));
+
+    let without = build_minimal_tiff_with_tags(1, None);
+    let idx = parse_cog(&without).unwrap();
+    assert_eq!(read_nodata_tag(&without, &idx).unwrap(), None);
+}

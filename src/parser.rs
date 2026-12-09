@@ -567,6 +567,25 @@ pub enum SparseParseResult {
     NeedsRanges(Vec<(u64, u64)>),
 }
 
+/// Read the raw `GDAL_NODATA` ASCII value of the main IFD of `index` from the contiguous file
+/// `bytes` it was parsed from, exactly as stored (`Ok(None)` when the tag is absent).
+///
+/// Useful when rewriting a TIFF without changing its sample type, where the original nodata text
+/// (for example `"-9999"` or `"nan"`) must be preserved verbatim rather than re-formatted from
+/// [`CogIndex::nodata`].
+pub fn read_nodata_tag(bytes: &[u8], index: &CogIndex) -> Result<Option<String>, TiffError> {
+    let reader = Reader {
+        backing: Backing::Contiguous(bytes),
+        bo: index.byte_order,
+    };
+    let (entries, _) = parse_ifd_entries(&reader, index.main_ifd_offset, index.is_bigtiff)?;
+    entries
+        .iter()
+        .find(|entry| entry.tag == TAG_GDAL_NODATA)
+        .map(|entry| entry.read_ascii(&reader))
+        .transpose()
+}
+
 /// Multi-range sans-IO sparse TIFF/BigTIFF parser.
 pub fn parse_cog_sparse_batch(chunks: &[(u64, Vec<u8>)]) -> Result<SparseParseResult, TiffError> {
     parse_cog_inner(Backing::Sparse(chunks), true)
