@@ -1,0 +1,17 @@
+[package]
+name = "cog-header"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/moradology/cog-header"
+description = "Zero-unsafe, sans-IO, codec-free Classic TIFF / BigTIFF / Cloud Optimized GeoTIFF header and IFD parser with GeoKeys, GCPs, RPC00B and GDAL metadata"
+readme = "README.md"
+keywords = ["geotiff", "cog", "tiff", "bigtiff", "gis"]
+categories = ["science::geo", "parsing"]
+
+[dependencies]
+thiserror = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
