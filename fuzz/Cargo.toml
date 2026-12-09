@@ -1,0 +1,30 @@
+[package]
+name = "cog-header-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+cog-header = { path = ".." }
+
+# Keep the fuzz crate out of any parent workspace.
+[workspace]
+
+[[bin]]
+name = "grid_ifd_graph"
+path = "fuzz_targets/grid_ifd_graph.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sparse_equivalence"
+path = "fuzz_targets/sparse_equivalence.rs"
+test = false
+doc = false
+bench = false

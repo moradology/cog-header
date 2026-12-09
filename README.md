@@ -34,3 +34,15 @@ For remote files, fetch the first 16–128 KiB, pass it to `parse_cog_sparse` (o
 ## License
 
 [MIT](LICENSE)
+
+## Fuzzing
+
+`fuzz/` is a standalone `cargo-fuzz` crate (not published) with two targets:
+
+- `grid_ifd_graph`: `parse_grid_ifds_with_limits` under small `GridLimits`; checks grid count and aggregate retained metadata stay within one budget.
+- `sparse_equivalence`: drives `parse_cog_sparse_batch` from an in-memory file and checks range sanity, per-round progress, and tile-location equivalence with `parse_cog`.
+
+```sh
+python3 fuzz/gen_seeds.py   # regenerate seeds (Classic/BigTIFF, II/MM, nested SubIFDs)
+cargo +nightly fuzz run grid_ifd_graph fuzz/corpus/grid_ifd_graph fuzz/seeds/grid_ifd_graph
+```
