@@ -9,7 +9,7 @@ use crate::prelude::*;
 
 use super::{
     Backing, CogParseState, MAX_COG_METADATA_BYTES, decode_ifd_tags, finalize_cog_index,
-    finalize_single_ifd, parse_ifd_entries, parse_tiff_header,
+    finalize_single_ifd, parse_ifd_entries, parse_tiff_header, per_band_bytes,
 };
 use crate::tags::TAG_SUB_IFDS;
 use crate::types::{CogIndex, TiffError};
@@ -141,6 +141,12 @@ pub fn parse_grid_ifds_with_limits(
         // The returned copy is retained alongside the index: charge it too.
         state.charge_meta_bytes(gdal_metadata.as_ref().map_or(0, String::len))?;
         finalize_single_ifd(reader.bo, offset, raw, &mut state)?;
+        // `finalize_cog_index` allocates per-band vectors: charge them before they exist.
+        let n_bands = state
+            .ifds
+            .first()
+            .map_or(0, |i| usize::from(i.samples_per_pixel));
+        state.charge_meta_bytes(per_band_bytes(n_bands))?;
         parsed_tag_bytes = state.parsed_tag_bytes;
         total_meta_bytes = state.total_meta_bytes;
         let index = finalize_cog_index(reader.bo, header.is_bigtiff, offset, state)?;

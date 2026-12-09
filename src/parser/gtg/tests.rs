@@ -190,3 +190,49 @@ fn sub_ifd_offsets_are_charged_before_decoding() {
         "got {err:?}"
     );
 }
+
+/// Classic little-endian single-IFD TIFF with `bands` chunky 8-bit samples per pixel.
+fn many_band_tiff(bands: u16) -> Vec<u8> {
+    let n = u32::from(bands);
+    let mut b = b"II*\0".to_vec();
+    b.extend_from_slice(&8u32.to_le_bytes());
+    let bits_at = 8 + 2 + 12 * 9 + 4;
+    let strip_at = bits_at + 2 * n;
+    let entries: [(u16, u16, u32, u32); 9] = [
+        (256, 3, 1, 2),
+        (257, 3, 1, 2),
+        (258, 3, n, bits_at),
+        (259, 3, 1, 1),
+        (262, 3, 1, 1),
+        (273, 4, 1, strip_at),
+        (277, 3, 1, n),
+        (278, 3, 1, 2),
+        (279, 4, 1, 4 * n),
+    ];
+    b.extend_from_slice(&9u16.to_le_bytes());
+    for (tag, ty, count, val) in entries {
+        b.extend_from_slice(&tag.to_le_bytes());
+        b.extend_from_slice(&ty.to_le_bytes());
+        b.extend_from_slice(&count.to_le_bytes());
+        b.extend_from_slice(&val.to_le_bytes());
+    }
+    b.extend_from_slice(&0u32.to_le_bytes());
+    for _ in 0..n {
+        b.extend_from_slice(&8u16.to_le_bytes());
+    }
+    b.extend(std::iter::repeat_n(0u8, 4 * bands as usize));
+    b
+}
+
+#[test]
+fn per_band_vectors_are_charged_to_the_budget() {
+    let bytes = many_band_tiff(1000);
+    // Generous budget parses; a budget below the ~72 KB of per-band storage must not.
+    let ok = parse_grid_ifds_with_limits(&bytes, GridLimits::new(4, 1 << 20)).unwrap();
+    assert_eq!(ok[0].index.scales.len(), 1000);
+    let err = parse_grid_ifds_with_limits(&bytes, GridLimits::new(4, 40_000)).unwrap_err();
+    assert!(
+        matches!(err, TiffError::Corrupt(msg) if msg.contains("metadata budget")),
+        "got {err:?}"
+    );
+}

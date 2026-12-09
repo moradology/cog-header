@@ -1806,6 +1806,16 @@ fn finalize_single_ifd(
     Ok(())
 }
 
+/// Backing storage `finalize_cog_index` allocates per band: `scales`/`offsets` (f32),
+/// `scales_f64`/`offsets_f64`, an empty `band_metadata` Vec and an empty description String.
+const fn per_band_bytes(n_bands: usize) -> usize {
+    let per_band = 2 * core::mem::size_of::<f32>()
+        + 2 * core::mem::size_of::<f64>()
+        + core::mem::size_of::<Vec<(String, String)>>()
+        + core::mem::size_of::<String>();
+    n_bands.saturating_mul(per_band)
+}
+
 fn finalize_cog_index(
     byte_order: ByteOrder,
     is_bigtiff: bool,

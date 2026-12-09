@@ -13,6 +13,11 @@ use arbitrary::Arbitrary;
 use cog_header::{GridLimits, parse_grid_ifds, parse_grid_ifds_with_limits};
 use libfuzzer_sys::fuzz_target;
 
+const PER_BAND_BYTES: usize = 2 * core::mem::size_of::<f32>()
+    + 2 * core::mem::size_of::<f64>()
+    + core::mem::size_of::<Vec<(String, String)>>()
+    + core::mem::size_of::<String>();
+
 #[derive(Debug, Arbitrary)]
 struct Input {
     /// `max_grid_ifds = 1 + max_grid_ifds % 64`.
@@ -44,6 +49,9 @@ fuzz_target!(|input: Input| {
                     .map(|i| i.retained_meta_bytes())
                     .sum::<usize>()
                     + g.gdal_metadata.as_ref().map_or(0, String::len)
+                    // Per-band vectors built by the index: scales/offsets (f32 and f64),
+                    // band_metadata and band_descriptions backing storage.
+                    + g.index.scales.len() * PER_BAND_BYTES
             })
             .sum();
         assert!(
