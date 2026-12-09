@@ -1,45 +1,36 @@
-# cog-header
+# `cog-header`
 
-Zero-unsafe, sans-IO parser for **Classic TIFF / BigTIFF / Cloud Optimized GeoTIFF** headers.
-It reads IFDs, GeoKeys, GCPs, GDAL metadata XML and RPC00B (tag 50844 and `.RPB` sidecars), and
-tells you exactly which byte ranges hold each tile. It does no I/O and has no codecs, so you
-choose the HTTP client and the decoder. WASM-ready (`wasm32-unknown-unknown`).
+**Zero-unsafe, sans-IO parser for Classic TIFF, BigTIFF, and Cloud Optimized GeoTIFF (COG) headers.** Reads IFDs, overviews, internal masks, GeoKeys, GCPs, GDAL metadata XML, PROJ GeoTIFF grids (`gtg`), and RPC00B (tag 50844 and `.RPB` sidecars), and tells you the exact byte range of every tile. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-- `#![forbid(unsafe_code)]`, one dependency (`thiserror`)
-- `parse_cog` for contiguous buffers
-- `parse_cog_sparse` / `parse_cog_sparse_batch` for speculative Range GETs: the parser returns
-  `NeedRange` (or a batch of ranges) instead of reading, so metadata costs one round trip per
-  round instead of one per tag array
-- Hostile-input caps on IFD entry counts and tag array sizes
+Only dependency is `thiserror`. `#![forbid(unsafe_code)]`, builds for `wasm32-unknown-unknown`. Not yet published to crates.io.
 
-## Quickstart
+## Why it exists
+
+`image-rs/tiff` expects `Read + Seek` over a whole file. Opening a remote COG over HTTP/S3 should take one speculative 16–128 KiB Range GET. `parse_cog_sparse` and `parse_cog_sparse_batch` return `TiffError::NeedRange` (or a batch of missing ranges) instead of doing I/O, so you keep control of the HTTP client, caching, and decoder.
+
+## Example
 
 ```rust
-use cog_header::{parse_cog, TileLocation, TiffError};
+use cog_header::{TileLocation, TiffError, parse_cog};
 
 fn inspect(header_and_ifds: &[u8]) -> Result<(), TiffError> {
     let index = parse_cog(header_and_ifds)?;
     let ifd = index.full_res();
     println!("{}x{} {:?}, EPSG {:?}", ifd.width, ifd.height, ifd.sample_type, index.epsg());
 
-    // Where do the bytes for tile (0, 0), band 0 live?
     if let TileLocation::Data { offset, len } = ifd.tile(0, 0, 0)? {
-        println!("fetch bytes {offset}..{}", offset + u64::from(len)); // Range GET, then decode
+        println!("fetch bytes {offset}..{}", offset + u64::from(len));
     }
     Ok(())
 }
 ```
 
-For remote files, fetch the first ~16 KiB, call `parse_cog_sparse`, and while it returns
-`TiffError::NeedRange { offset, end }` fetch that range and call it again. Use
-`parse_cog_sparse_batch` to collect several missing ranges per round trip.
+For remote files, fetch the first 16–128 KiB, pass it to `parse_cog_sparse` (or `parse_cog_sparse_batch`), fetch any requested ranges, and re-run until it returns `Ok(CogIndex)`.
 
-## Scope
+## What this is not
 
-In: header/IFD parsing, overviews, internal masks, `CogIndex::epsg`, `GeoKeys`, `fit_gcps`,
-`rpc::parse_rpc_tag_50844`, `rpc::parse_rpc_rpb`, GDAL `scale`/`offset`/nodata/band metadata.
-Out: pixel decoding and writing GeoTIFFs.
+**Header and metadata parser only.** No pixel codecs, no predictor math (see `tiff-predictor`), and no GeoTIFF writer. If you want to decode local TIFF images end to end, use `tiff`.
 
 ## License
 
-MIT
+[MIT](LICENSE)
