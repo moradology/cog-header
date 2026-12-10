@@ -188,4 +188,9 @@ END_GROUP = IMAGE
     assert_eq!(parsed_a.coeffs().line_num_coeff[10], 0.77); // PLH
     assert_eq!(parsed_a.coeffs().line_num_coeff[12], 0.55); // LP^2
     assert_eq!(parsed_a.coeffs().line_num_coeff[14], 0.44); // L^2P
+
+    // Trait conversions on Rpc / RpcCoeffs.
+    let coeffs: RpcCoeffs = parsed_a.into();
+    let roundtrip = Rpc::try_from(coeffs.clone()).expect("TryFrom<RpcCoeffs>");
+    assert_eq!(roundtrip.as_ref(), &coeffs);
 }

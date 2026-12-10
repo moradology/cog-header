@@ -401,3 +401,35 @@ fn ifd_and_mask_tiles_iterators_match_indexed_lookup() {
     }
     assert_eq!(planar.tiles().collect::<Vec<_>>(), expected);
 }
+
+#[test]
+fn standard_conversions_defaults_and_display_impls() {
+    assert_eq!(
+        ByteRange::try_from(10..25).unwrap(),
+        ByteRange::from_start_end(10, 25).unwrap()
+    );
+    assert!(ByteRange::try_from(Range { start: 25, end: 10 }).is_err());
+
+    assert_eq!(Compression::from(8u16), Compression::Deflate);
+    assert_eq!(u16::from(Compression::Deflate), 8);
+    assert_eq!(Compression::Deflate.to_string(), "Deflate");
+    assert_eq!(Compression::LercZstd.to_string(), "LERC+Zstd");
+    assert_eq!(Compression::Other(42).to_string(), "compression 42");
+
+    assert_eq!(Photometric::from(2u16), Photometric::Rgb);
+    assert_eq!(u16::from(Photometric::Rgb), 2);
+
+    assert_eq!(Predictor::try_from(3u16), Ok(Predictor::FloatingPoint));
+    assert_eq!(u16::from(Predictor::FloatingPoint), 3);
+    assert_eq!(Predictor::try_from(99u16), Err(Unsupported::Predictor(99)));
+
+    assert_eq!(PlanarConfig::default(), PlanarConfig::Chunky);
+    assert_eq!(PlanarConfig::Chunky.to_string(), "chunky");
+    assert_eq!(PlanarConfig::Planar.to_string(), "planar");
+    assert_eq!(ByteOrder::Little.to_string(), "little");
+    assert_eq!(ByteOrder::Big.to_string(), "big");
+    assert_eq!(TiffVariant::Classic.to_string(), "classic");
+    assert_eq!(TiffVariant::Big.to_string(), "big");
+    assert_eq!(Chunking::Tiles.to_string(), "tiles");
+    assert_eq!(Chunking::Strips { rows_per_strip: 8 }.to_string(), "strips");
+}

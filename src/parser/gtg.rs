@@ -69,6 +69,20 @@ impl Grid {
     }
 }
 
+impl AsRef<CogIndex> for Grid {
+    #[inline]
+    fn as_ref(&self) -> &CogIndex {
+        &self.index
+    }
+}
+
+impl From<Grid> for CogIndex {
+    #[inline]
+    fn from(grid: Grid) -> Self {
+        grid.index
+    }
+}
+
 /// Parse every grid IFD of a contiguous TIFF prefix: the top-level chain in file order, each
 /// followed by its `SubIFDs` subtree (depth first). Reduced-resolution (`NewSubfileType & 1`)
 /// and mask (`& 4`) IFDs are skipped.
@@ -77,6 +91,41 @@ impl Grid {
 /// `SubIFDs` tag claiming millions of children is rejected before any child offset is
 /// materialized), and `max_metadata_bytes` bounds decoded tags and the retained metadata of every
 /// returned grid combined.
+///
+/// # Example
+///
+/// ```
+/// use cog_header::{ParseLimits, TiffError, parse_grids};
+///
+/// // Minimal single-grid 2x2 uncompressed little-endian TIFF.
+/// let entries: [(u16, u16, u32, u32); 8] = [
+///     (256, 3, 1, 2),   // ImageWidth
+///     (257, 3, 1, 2),   // ImageLength
+///     (258, 3, 1, 8),   // BitsPerSample
+///     (259, 3, 1, 1),   // Compression: none
+///     (262, 3, 1, 1),   // MinIsBlack
+///     (273, 4, 1, 110), // StripOffsets
+///     (278, 3, 1, 2),   // RowsPerStrip
+///     (279, 4, 1, 4),   // StripByteCounts
+/// ];
+/// let mut bytes = b"II*\0".to_vec();
+/// bytes.extend_from_slice(&8u32.to_le_bytes());
+/// bytes.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+/// for (tag, ty, count, val) in entries {
+///     bytes.extend_from_slice(&tag.to_le_bytes());
+///     bytes.extend_from_slice(&ty.to_le_bytes());
+///     bytes.extend_from_slice(&count.to_le_bytes());
+///     bytes.extend_from_slice(&val.to_le_bytes());
+/// }
+/// bytes.extend_from_slice(&0u32.to_le_bytes());
+/// bytes.resize(114, 0);
+///
+/// let grids = parse_grids(&bytes, &ParseLimits::default())?;
+/// assert_eq!(grids.len(), 1);
+/// assert_eq!(grids[0].parent(), None);
+/// assert_eq!(grids[0].index().full_res().size(), (2, 2));
+/// # Ok::<(), TiffError>(())
+/// ```
 ///
 /// # Errors
 ///

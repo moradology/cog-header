@@ -274,6 +274,32 @@ where
 /// Parse and validate a `.RPB` sidecar text file (DigitalGlobe / Maxar / Planet `RPC00B` or
 /// `RPC00A`).
 ///
+/// # Example
+///
+/// ```
+/// use cog_header::{TiffError, rpc::parse_rpc_rpb};
+///
+/// let rpb = r#"
+/// SpecId = "RPC00B";
+/// BEGIN_GROUP = IMAGE
+///     lineOffset = 500; sampOffset = 500;
+///     latOffset = 37.75; longOffset = -122.25; heightOffset = 100;
+///     lineScale = 500; sampScale = 500;
+///     latScale = 0.05; longScale = 0.05; heightScale = 500;
+///     lineNumCoef = (0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+///     lineDenCoef = (1, 0,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+///     sampNumCoef = (0, 1,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+///     sampDenCoef = (1, 0,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+/// END_GROUP = IMAGE
+/// "#;
+///
+/// let rpc = parse_rpc_rpb(rpb)?;
+/// // `tangent_affine()` maps pixel-corner (col, row) -> WGS84 (lon_deg, lat_deg).
+/// let (lon, lat) = rpc.tangent_affine().forward(500.5, 500.5);
+/// assert!((lon - (-122.25)).abs() < 1e-9 && (lat - 37.75).abs() < 1e-9);
+/// # Ok::<(), TiffError>(())
+/// ```
+///
 /// # Errors
 ///
 /// [`TiffError::InvalidRpc`] when a required field is missing, unparseable, or fails [`Rpc::new`]

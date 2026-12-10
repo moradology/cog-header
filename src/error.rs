@@ -23,6 +23,18 @@ pub enum ErrorKind {
     OutOfBounds,
 }
 
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Incomplete => "incomplete",
+            Self::Corrupt => "corrupt",
+            Self::Unsupported => "unsupported",
+            Self::LimitExceeded => "limit exceeded",
+            Self::OutOfBounds => "out of bounds",
+        })
+    }
+}
+
 /// A valid-TIFF feature this crate does not model. Carried by [`TiffError::Unsupported`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
 #[non_exhaustive]

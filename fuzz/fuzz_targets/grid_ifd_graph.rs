@@ -9,7 +9,7 @@
 //! - every `parent` points at an earlier grid.
 #![no_main]
 
-use cog_header::{Ifd, ParseLimits, PlanarConfig, parse_grids};
+use cog_header::{Ifd, ParseLimits, parse_grids};
 use libfuzzer_sys::fuzz_target;
 
 /// Per-band storage the index keeps: scale and offset (`f64`), a description `String`, and a
@@ -24,16 +24,8 @@ const TILE_ENTRY_BYTES: usize = 12;
 /// Lower bound on the bytes the parser retains (and charges) for one level, from the public API.
 fn retained(ifd: &Ifd) -> usize {
     let layout = ifd.layout();
-    let (across, down) = ifd.tile_grid();
-    let planes = match layout.planar_config() {
-        PlanarConfig::Chunky => 1,
-        PlanarConfig::Planar => usize::from(layout.samples_per_pixel()),
-    };
-    let tiles = across as usize * down as usize * planes;
-    let mask_tiles = ifd.mask().map_or(0, |m| {
-        let (a, d) = m.tile_grid();
-        a as usize * d as usize
-    });
+    let tiles = ifd.tiles().len();
+    let mask_tiles = ifd.mask().map_or(0, |m| m.tiles().len());
     (tiles + mask_tiles) * TILE_ENTRY_BYTES
         + layout.extra_samples().len() * 2
         + layout.jpeg_tables().map_or(0, <[u8]>::len)

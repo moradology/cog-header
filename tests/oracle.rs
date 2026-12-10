@@ -25,11 +25,7 @@ fn transform_str(ifd: &Ifd) -> Option<String> {
 
 fn blocks(out: &mut Fields, prefix: &str, ifd: &Ifd) {
     let (across, down) = ifd.tile_grid();
-    let planes = match ifd.layout().planar_config() {
-        cog_header::PlanarConfig::Planar => ifd.layout().samples_per_pixel(),
-        cog_header::PlanarConfig::Chunky => 1,
-    };
-    for band in 0..planes {
+    for band in 0..ifd.plane_count() {
         for ty in 0..down {
             for tx in 0..across {
                 let v = match ifd.tile(tx, ty, band) {
@@ -44,22 +40,8 @@ fn blocks(out: &mut Fields, prefix: &str, ifd: &Ifd) {
 }
 
 fn common(out: &mut Fields, index: &CogIndex) {
-    out.insert(
-        "variant".into(),
-        match index.variant() {
-            cog_header::TiffVariant::Classic => "classic",
-            cog_header::TiffVariant::Big => "big",
-        }
-        .into(),
-    );
-    out.insert(
-        "byte_order".into(),
-        match index.byte_order() {
-            cog_header::ByteOrder::Little => "little",
-            cog_header::ByteOrder::Big => "big",
-        }
-        .into(),
-    );
+    out.insert("variant".into(), index.variant().to_string());
+    out.insert("byte_order".into(), index.byte_order().to_string());
 }
 
 fn actual_cog(index: &CogIndex) -> Fields {
@@ -110,21 +92,10 @@ fn actual_cog(index: &CogIndex) -> Fields {
         );
         let (bw, bh) = l.layout().block_size();
         o.insert(format!("{p}.block"), format!("{bw} {bh}"));
-        o.insert(
-            format!("{p}.chunking"),
-            match l.layout().chunking() {
-                cog_header::Chunking::Tiles => "tiles",
-                cog_header::Chunking::Strips { .. } => "strips",
-            }
-            .into(),
-        );
+        o.insert(format!("{p}.chunking"), l.layout().chunking().to_string());
         o.insert(
             format!("{p}.planar"),
-            match l.layout().planar_config() {
-                cog_header::PlanarConfig::Chunky => "chunky",
-                cog_header::PlanarConfig::Planar => "planar",
-            }
-            .into(),
+            l.layout().planar_config().to_string(),
         );
         o.insert(
             format!("{p}.compression"),

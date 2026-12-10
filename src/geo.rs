@@ -349,6 +349,13 @@ impl GcpFit {
     }
 }
 
+impl From<GcpFit> for PixelTransform {
+    #[inline]
+    fn from(fit: GcpFit) -> Self {
+        fit.transform
+    }
+}
+
 #[inline(always)]
 fn term_count(order: u8) -> usize {
     match order {
@@ -647,6 +654,26 @@ fn fit_poly_pair(pts: &[(f64, f64, f64, f64)], order: u8) -> Option<PolyPairFit>
 
 /// Fit an affine (or order 2–3 polynomial when residuals exceed 0.05 px) to TIFF `ModelTiepointTag`
 /// 6-tuples `(col, row, z_px, x, y, z)`.
+///
+/// # Example
+///
+/// ```
+/// use cog_header::{PixelTransform, fit_gcps};
+///
+/// // Four corner tiepoints mapping a 100x100 raster onto [10, 20] x [40, 50].
+/// let tiepoints: [f64; 24] = [
+///     0.0,   0.0,   0.0, 10.0, 50.0, 0.0,
+///     100.0, 0.0,   0.0, 20.0, 50.0, 0.0,
+///     0.0,   100.0, 0.0, 10.0, 40.0, 0.0,
+///     100.0, 100.0, 0.0, 20.0, 40.0, 0.0,
+/// ];
+/// let fit = fit_gcps(&tiepoints, false).expect("non-collinear GCPs");
+/// assert!(fit.residual_px() < 1e-9);
+///
+/// let transform: PixelTransform = fit.into();
+/// let (x, y) = transform.to_crs(50.0, 50.0);
+/// assert!((x - 15.0).abs() < 1e-9 && (y - 45.0).abs() < 1e-9);
+/// ```
 pub fn fit_gcps(tiepoints: &[f64], pixel_is_point: bool) -> Option<GcpFit> {
     let (records, remainder) = tiepoints.as_chunks::<6>();
     let n_gcps = records.len();
@@ -1079,5 +1106,28 @@ impl Rpc {
             crate::math::hypot(aff.a, aff.d),
             crate::math::hypot(aff.b, aff.e),
         )
+    }
+}
+
+impl TryFrom<RpcCoeffs> for Rpc {
+    type Error = TiffError;
+
+    #[inline]
+    fn try_from(coeffs: RpcCoeffs) -> Result<Self, Self::Error> {
+        Self::new(coeffs)
+    }
+}
+
+impl AsRef<RpcCoeffs> for Rpc {
+    #[inline]
+    fn as_ref(&self) -> &RpcCoeffs {
+        &self.coeffs
+    }
+}
+
+impl From<Rpc> for RpcCoeffs {
+    #[inline]
+    fn from(rpc: Rpc) -> Self {
+        rpc.coeffs
     }
 }

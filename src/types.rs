@@ -76,6 +76,16 @@ impl From<ByteRange> for Range<u64> {
     }
 }
 
+impl TryFrom<Range<u64>> for ByteRange {
+    type Error = TiffError;
+
+    #[inline]
+    fn try_from(r: Range<u64>) -> Result<Self, Self::Error> {
+        Self::from_start_end(r.start, r.end)
+            .ok_or(TiffError::corrupt("byte range start exceeds end"))
+    }
+}
+
 impl fmt::Display for ByteRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "[{}..{})", self.start, self.end)
@@ -231,6 +241,15 @@ pub enum ByteOrder {
     Big,
 }
 
+impl fmt::Display for ByteOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Little => "little",
+            Self::Big => "big",
+        })
+    }
+}
+
 /// TIFF container variant from the header magic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TiffVariant {
@@ -238,6 +257,15 @@ pub enum TiffVariant {
     Classic,
     /// BigTIFF (magic 43, 64-bit offsets).
     Big,
+}
+
+impl fmt::Display for TiffVariant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Classic => "classic",
+            Self::Big => "big",
+        })
+    }
 }
 
 /// Raster block compression scheme (TIFF tag 259).
@@ -311,6 +339,39 @@ impl Compression {
     }
 }
 
+impl From<u16> for Compression {
+    #[inline]
+    fn from(code: u16) -> Self {
+        Self::from_code(code)
+    }
+}
+
+impl From<Compression> for u16 {
+    #[inline]
+    fn from(c: Compression) -> Self {
+        c.tiff_code()
+    }
+}
+
+impl fmt::Display for Compression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::None => "none",
+            Self::Lzw => "LZW",
+            Self::Jpeg => "JPEG",
+            Self::Deflate => "Deflate",
+            Self::PackBits => "PackBits",
+            Self::Zstd => "Zstd",
+            Self::Webp => "WebP",
+            Self::Jxl => "JXL",
+            Self::Lerc => "LERC",
+            Self::LercDeflate => "LERC+Deflate",
+            Self::LercZstd => "LERC+Zstd",
+            Self::Other(code) => return write!(f, "compression {code}"),
+        })
+    }
+}
+
 /// Predictor applied before compression / undone after decompression (TIFF tag 317).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -380,6 +441,22 @@ impl fmt::Display for Predictor {
             Self::HorizontalInt => "horizontal differencing",
             Self::FloatingPoint => "floating-point",
         })
+    }
+}
+
+impl TryFrom<u16> for Predictor {
+    type Error = crate::error::Unsupported;
+
+    #[inline]
+    fn try_from(code: u16) -> Result<Self, Self::Error> {
+        Self::from_code(code).ok_or(crate::error::Unsupported::Predictor(code))
+    }
+}
+
+impl From<Predictor> for u16 {
+    #[inline]
+    fn from(p: Predictor) -> Self {
+        p.tiff_code()
     }
 }
 
@@ -469,6 +546,20 @@ impl Photometric {
     }
 }
 
+impl From<u16> for Photometric {
+    #[inline]
+    fn from(code: u16) -> Self {
+        Self::from_code(code)
+    }
+}
+
+impl From<Photometric> for u16 {
+    #[inline]
+    fn from(p: Photometric) -> Self {
+        p.tiff_code()
+    }
+}
+
 impl fmt::Display for Photometric {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -492,12 +583,22 @@ impl fmt::Display for Photometric {
 }
 
 /// Sample storage order within a raster block (TIFF tag 284).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum PlanarConfig {
     /// Pixel-interleaved: `[b0, b1, b2, ...]` per pixel (TIFF value 1).
+    #[default]
     Chunky,
     /// Band-separate: one block plane per band (TIFF value 2).
     Planar,
+}
+
+impl fmt::Display for PlanarConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Chunky => "chunky",
+            Self::Planar => "planar",
+        })
+    }
 }
 
 /// How an IFD's pixels are cut into blocks.
@@ -511,6 +612,15 @@ pub enum Chunking {
         /// Effective `RowsPerStrip` (clamped to the image height).
         rows_per_strip: u32,
     },
+}
+
+impl fmt::Display for Chunking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Tiles => "tiles",
+            Self::Strips { .. } => "strips",
+        })
+    }
 }
 
 /// Non-default YCbCr-to-RGB conversion parameters from TIFF tags 529 (`YCbCrCoefficients`) and
