@@ -1,7 +1,52 @@
 use super::*;
+use crate::buffer::Parse;
+use crate::index::NodataValue;
 #[allow(unused_imports)]
 use crate::prelude::*;
-use crate::types::{TileLocation, YCbCrParams};
+use crate::types::TileLocation;
+
+fn is_corrupt(err: &TiffError, msg: &str) -> bool {
+    matches!(err, TiffError::Corrupt { what, .. } if *what == msg)
+}
+
+fn is_limit(err: &TiffError, name: &str) -> bool {
+    matches!(err, TiffError::LimitExceeded { limit } if *limit == name)
+}
+
+fn level(index: &CogIndex, i: usize) -> &Ifd {
+    index.levels().nth(i).expect("level index in range")
+}
+
+fn data(start: u64, len: u64) -> TileLocation {
+    TileLocation::Data(ByteRange::from_offset_len(start, len).unwrap())
+}
+
+/// Drive a [`HeaderBuffer`] against an in-memory file until it completes, returning the index and
+/// the number of fetch rounds.
+fn parse_incrementally(file: &[u8], initial: usize) -> (Result<CogIndex, TiffError>, usize) {
+    let mut buf = HeaderBuffer::new();
+    buf.insert(0, &file[..initial.min(file.len())]);
+    for round in 0..64 {
+        match buf.parse(&ParseLimits::default()) {
+            Ok(Parse::Complete(index)) => return (Ok(index), round),
+            Ok(Parse::Incomplete(ranges)) => {
+                assert!(!ranges.is_empty());
+                let before = buf.resident_len();
+                for r in ranges {
+                    let end = (r.end() as usize).min(file.len());
+                    let start = (r.start() as usize).min(end);
+                    buf.insert(r.start(), &file[start..end]);
+                }
+                assert!(
+                    buf.resident_len() > before,
+                    "round {round} made no progress"
+                );
+            }
+            Err(e) => return (Err(e), round),
+        }
+    }
+    panic!("no completion after 64 rounds");
+}
 
 #[test]
 fn hostile_bigtiff_num_entries_overflow_is_rejected_cleanly() {
@@ -16,7 +61,8 @@ fn hostile_bigtiff_num_entries_overflow_is_rejected_cleanly() {
     buf.extend_from_slice(&(1u64 << 62).to_le_bytes()); // overflowing num_entries
     buf.extend_from_slice(&0u64.to_le_bytes()); // next IFD
     let err = parse_cog(&buf).unwrap_err();
-    assert!(matches!(err, TiffError::Corrupt(_)), "got {err:?}");
+    assert!(is_limit(&err, "max_ifd_entries"), "got {err:?}");
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
 }
 
 #[test]
@@ -34,14 +80,15 @@ fn hostile_integer_array_type_and_amplification_are_rejected_before_alloc() {
     buf.extend_from_slice(&0u32.to_le_bytes());
     buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD
     let err = parse_cog(&buf).unwrap_err();
-    assert!(matches!(err, TiffError::Corrupt(_)), "got {err:?}");
+    // The decoded size is charged to the budget before the type is even looked at.
+    assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
 
     // Same header with ty=TYPE_SHORT (3) and count=8_000_000: wire=16 MiB, output u64=64 MiB
     // (> 32 MiB cap), must be rejected before reading or allocating.
     buf[12..14].copy_from_slice(&TYPE_SHORT.to_le_bytes());
     buf[14..18].copy_from_slice(&8_000_000u32.to_le_bytes());
     let err2 = parse_cog(&buf).unwrap_err();
-    assert!(matches!(err2, TiffError::Corrupt(_)), "got {err2:?}");
+    assert!(is_limit(&err2, "max_tag_array_bytes"), "got {err2:?}");
 }
 
 #[test]
@@ -59,9 +106,17 @@ fn hostile_duplicate_ifd_tags_are_rejected_immediately() {
     }
     buf.extend_from_slice(&0u32.to_le_bytes());
     let err = parse_cog(&buf).unwrap_err();
-    assert!(
-        matches!(err, TiffError::Corrupt("duplicate TIFF tag in IFD")),
-        "got {err:?}"
+    assert_eq!(
+        err,
+        TiffError::Corrupt {
+            what: "duplicate TIFF tag in IFD",
+            tag: Some(TAG_TILE_OFFSETS),
+            ifd_offset: Some(8),
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "corrupt TIFF structure: duplicate TIFF tag in IFD (tag 324, IFD at offset 8)"
     );
 }
 
@@ -79,11 +134,8 @@ fn unknown_field_type_on_ascii_tag_is_rejected_without_range_fetch() {
     buf.extend_from_slice(&0u32.to_le_bytes());
     let err = parse_cog(&buf).unwrap_err();
     assert!(
-        matches!(
-            err,
-            TiffError::Corrupt("unexpected TIFF field type for ASCII tag")
-        ),
-        "expected Corrupt(unexpected TIFF field type for ASCII tag), got {err:?}"
+        is_corrupt(&err, "unexpected TIFF field type for ASCII tag"),
+        "got {err:?}"
     );
 }
 
@@ -102,10 +154,7 @@ fn duplicate_lerc_parameters_rejected() {
     }
     buf.extend_from_slice(&0u32.to_le_bytes());
     let err = parse_cog(&buf).unwrap_err();
-    assert!(
-        matches!(err, TiffError::Corrupt("duplicate TIFF tag in IFD")),
-        "got {err:?}"
-    );
+    assert!(is_corrupt(&err, "duplicate TIFF tag in IFD"), "got {err:?}");
 }
 
 #[test]
@@ -116,7 +165,7 @@ fn miniswhite_synthesizes_inverted_grayscale_palette() {
         .build();
     let cog = parse_cog(&buf).expect("parse MinIsWhite TIFF");
     let pal = cog
-        .color_map
+        .color_map()
         .expect("MinIsWhite should synthesize inverted palette");
     assert_eq!(pal.len(), 256);
     assert_eq!(pal[0], [255, 255, 255, 255]);
@@ -132,10 +181,13 @@ fn miniswhite_uint16_preserves_photometric_without_synthesizing_palette() {
         .pixels_bytes(vec![0u8; 8])
         .build();
     let cog = parse_cog(&buf).expect("parse 16-bit MinIsWhite TIFF");
-    assert_eq!(cog.full_res().photometric, 0);
-    assert_eq!(cog.full_res().sample_type, SampleType::Uint16);
+    assert_eq!(
+        cog.full_res().layout().photometric(),
+        Photometric::MinIsWhite
+    );
+    assert_eq!(cog.full_res().layout().sample_type(), SampleType::Uint16);
     assert!(
-        cog.color_map.is_none(),
+        cog.color_map().is_none(),
         "16-bit MinIsWhite must not synthesize a 65,536-entry ColorMap"
     );
 }
@@ -153,7 +205,11 @@ fn jxl_compression_tags_map_to_jxl_and_50000_stays_zstd() {
             .pixels_bytes(vec![0u8; 16])
             .build();
         let cog = parse_cog(&buf).expect("parse compression TIFF");
-        assert_eq!(cog.full_res().compression, expected, "code={code}");
+        assert_eq!(
+            cog.full_res().layout().compression(),
+            expected,
+            "code={code}"
+        );
     }
 }
 
@@ -180,11 +236,9 @@ fn parses_rpc_tag_50844_and_gdal_metadata_rpc_domain() {
         .pixels_bytes(vec![1u8; 64 * 64])
         .build();
     let cog = parse_cog(&buf).expect("parse RPC tag 50844 TIFF");
-    assert!(cog.is_georeferenced());
-    assert!(!cog.has_geo_transform());
-    assert_eq!(cog.georef(), crate::Georef::RpcOnly);
-    assert!(cog.rpc.is_some());
-    let (rx, ry) = cog.full_res().pixel_resolution();
+    assert_eq!(cog.georef(), GeorefSource::Rpc);
+    assert!(cog.rpc().valid().is_some());
+    let (rx, ry) = cog.full_res().transform().unwrap().resolution();
     assert!((rx - 0.01 / 32.0).abs() < 1e-10);
     assert!((ry - 0.01 / 32.0).abs() < 1e-10);
 
@@ -212,26 +266,28 @@ fn parses_rpc_tag_50844_and_gdal_metadata_rpc_domain() {
         .pixels_bytes(vec![1u8; 64 * 64])
         .build();
     let cog2 = parse_cog(&buf2).expect("parse GDAL_METADATA RPC TIFF");
-    assert!(cog2.is_georeferenced());
-    let rpc = *cog2.rpc.expect("parsed GDAL RPC");
+    assert_eq!(cog2.georef(), GeorefSource::Rpc);
+    let rpc = cog2.rpc().valid().expect("parsed GDAL RPC").clone();
     rpc_vals[53] = 0.0; // Remove the sample derivative, making the tangent singular.
     let buf = RawTiffBuilder::new(64, 64)
         .rpc(rpc_vals.to_vec())
         .pixels_bytes(vec![1u8; 64 * 64])
         .build();
-    let mut index = parse_cog(&buf).expect("parse TIFF with singular RPC");
-    assert!(index.has_unusable_rpc());
-    assert!(index.rpc.is_none());
+    let index = parse_cog(&buf).expect("parse TIFF with singular RPC");
+    assert_eq!(index.georef(), GeorefSource::None);
+    assert_eq!(index.rpc(), &RpcState::Invalid);
+    assert!(index.full_res().transform().is_none());
 
-    let mut singular = rpc.clone();
+    // A singular model cannot even be constructed, so it can never reach an index.
+    let mut singular = rpc.coeffs().clone();
     singular.samp_num_coeff[1] = 0.0;
-    index.attach_rpc(rpc);
-    assert_eq!(index.georef(), crate::Georef::RpcOnly);
-    let tangent_res = index.full_res().pixel_resolution();
-    index.attach_rpc(singular);
-    assert_eq!(index.georef(), crate::Georef::RpcOnly);
-    assert!(index.rpc.is_some());
-    assert_eq!(index.full_res().pixel_resolution(), tangent_res);
+    assert_eq!(Rpc::new(singular), Err(TiffError::InvalidRpc));
+
+    let index = index.with_rpc(rpc.clone()).expect("attach valid RPC");
+    assert_eq!(index.georef(), GeorefSource::Rpc);
+    assert_eq!(index.rpc().valid(), Some(&rpc));
+    let (rx, _) = index.full_res().transform().unwrap().resolution();
+    assert!((rx - 0.01 / 32.0).abs() < 1e-10);
 }
 
 #[test]
@@ -650,7 +706,10 @@ fn read_typed_vec_handles_le_be_and_width_conversions() {
         );
         assert!(matches!(
             e_u64.read_typed_vec::<u32>(&r),
-            Err(TiffError::Corrupt("tile byte count exceeds u32"))
+            Err(Fault::Error(TiffError::Corrupt {
+                what: "tile byte count exceeds u32",
+                ..
+            }))
         ));
 
         let e_f64 = TagEntry {
@@ -735,88 +794,85 @@ fn build_minimal_tiff_with_tags(photometric: u16, gdal_nodata: Option<&str>) -> 
 
 #[test]
 fn parse_cog_gdal_nodata_variants_and_unparseable_raw() {
-    let idx_comma = parse_cog(&build_minimal_tiff_with_tags(1, Some("7,0"))).unwrap();
-    assert_eq!(idx_comma.nodata_f64, Some(7.0));
-    assert_eq!(idx_comma.nodata_raw, None);
+    let nodata = |text: &str| {
+        parse_cog(&build_minimal_tiff_with_tags(1, Some(text)))
+            .unwrap()
+            .nodata()
+            .cloned()
+    };
+    let f64_of = |text: &str| nodata(text).and_then(|n| n.as_f64());
 
-    let idx_hex = parse_cog(&build_minimal_tiff_with_tags(1, Some("0x07"))).unwrap();
-    assert_eq!(idx_hex.nodata_f64, Some(0.0));
-    assert_eq!(idx_hex.nodata_raw, None);
+    assert_eq!(f64_of("7,0"), Some(7.0));
+    assert_eq!(nodata("7,0").unwrap().raw(), "7,0");
+    assert_eq!(f64_of("0x07"), Some(0.0));
+    assert_eq!(f64_of("7e0"), Some(7.0));
+    assert_eq!(
+        nodata("7e0").unwrap().value(),
+        Some(NodataValue::Float(7.0))
+    );
+    assert!(f64_of("-NaN").unwrap().is_nan());
+    assert_eq!(f64_of("-inf"), Some(f64::NEG_INFINITY));
+    assert_eq!(
+        nodata("-9999").unwrap().value(),
+        Some(NodataValue::Int(-9999))
+    );
+    assert_eq!(nodata("-9999").unwrap().as_f64(), Some(-9999.0));
+    // "-0" is exactly integer zero; the sign survives in the raw text.
+    let neg_zero = nodata("-0").unwrap();
+    assert_eq!(
+        (neg_zero.value(), neg_zero.raw()),
+        (Some(NodataValue::Int(0)), "-0")
+    );
 
-    let idx_sci = parse_cog(&build_minimal_tiff_with_tags(1, Some("7e0"))).unwrap();
-    assert_eq!(idx_sci.nodata_f64, Some(7.0));
-    assert_eq!(idx_sci.nodata_raw, None);
+    // Non-numeric text is kept verbatim with no value.
+    let none = nodata("none").unwrap();
+    assert_eq!(none.raw(), "none");
+    assert_eq!(none.value(), None);
+    assert_eq!(none.as_f64(), None);
 
-    let idx_nan = parse_cog(&build_minimal_tiff_with_tags(1, Some("-NaN"))).unwrap();
-    assert!(idx_nan.nodata_f64.unwrap().is_nan());
-    assert_eq!(idx_nan.nodata_raw, None);
+    assert_eq!(nodata(""), None);
 
-    let idx_inf = parse_cog(&build_minimal_tiff_with_tags(1, Some("-inf"))).unwrap();
-    assert_eq!(idx_inf.nodata_f64, Some(f64::NEG_INFINITY));
-    assert_eq!(idx_inf.nodata_raw, None);
+    let big = nodata("9007199254740993").unwrap();
+    assert_eq!(big.as_i64(), Some(9_007_199_254_740_993));
+    assert_eq!(big.as_u64(), Some(9_007_199_254_740_993));
 
-    let idx_none = parse_cog(&build_minimal_tiff_with_tags(1, Some("none"))).unwrap();
-    assert_eq!(idx_none.nodata_f64, None);
-    assert_eq!(idx_none.nodata, None);
-    assert_eq!(idx_none.nodata_raw.as_deref(), Some("none"));
+    let neg = nodata("-9007199254740993").unwrap();
+    assert_eq!(neg.as_i64(), Some(-9_007_199_254_740_993));
+    assert_eq!(neg.as_u64(), None);
 
-    let idx_empty = parse_cog(&build_minimal_tiff_with_tags(1, Some(""))).unwrap();
-    assert_eq!(idx_empty.nodata_f64, None);
-    assert_eq!(idx_empty.nodata_raw, None);
+    let u64_max = nodata("18446744073709551614").unwrap();
+    assert_eq!(u64_max.value(), Some(NodataValue::UInt(u64::MAX - 1)));
+    assert_eq!(u64_max.as_i64(), None);
+    assert_eq!(u64_max.as_u64(), Some(u64::MAX - 1));
 
-    let idx_u64 = parse_cog(&build_minimal_tiff_with_tags(1, Some("9007199254740993"))).unwrap();
-    assert_eq!(idx_u64.nodata_i64, Some(9_007_199_254_740_993));
-    assert_eq!(idx_u64.nodata_u64, Some(9_007_199_254_740_993));
-
-    let idx_neg_i64 =
-        parse_cog(&build_minimal_tiff_with_tags(1, Some("-9007199254740993"))).unwrap();
-    assert_eq!(idx_neg_i64.nodata_i64, Some(-9_007_199_254_740_993));
-    assert_eq!(idx_neg_i64.nodata_u64, None);
-
-    let idx_u64_max = parse_cog(&build_minimal_tiff_with_tags(
-        1,
-        Some("18446744073709551614"),
-    ))
-    .unwrap();
-    assert_eq!(idx_u64_max.nodata_i64, None);
-    assert_eq!(idx_u64_max.nodata_u64, Some(u64::MAX - 1));
+    // Floats never claim an exact integer view.
+    assert_eq!(nodata("1.5").unwrap().as_i64(), None);
 }
 
 #[test]
-fn parse_cog_rejects_unsupported_photometric_interpretations() {
-    for (code, expected_name) in [
-        (4, "TransparencyMask"),
-        (5, "CMYK"),
-        (8, "CIELab"),
-        (9, "ICCLab"),
-        (10, "ITULab"),
-        (32803, "CFA"),
-        (32844, "LogL"),
-        (32845, "LogLuv"),
-        (999, "Unknown"),
+fn parse_cog_reports_every_photometric_without_rejecting_it() {
+    // A codec-free parser leaves color-space support to the decoder.
+    for (code, expected) in [
+        (0u16, Photometric::MinIsWhite),
+        (1, Photometric::MinIsBlack),
+        (2, Photometric::Rgb),
+        (3, Photometric::Palette),
+        (4, Photometric::TransparencyMask),
+        (5, Photometric::Separated),
+        (6, Photometric::YCbCr),
+        (8, Photometric::CieLab),
+        (9, Photometric::IccLab),
+        (10, Photometric::ItuLab),
+        (32803, Photometric::Cfa),
+        (32844, Photometric::LogL),
+        (32845, Photometric::LogLuv),
+        (999, Photometric::Other(999)),
     ] {
         let tiff = build_minimal_tiff_with_tags(code, None);
-        let err = parse_cog(&tiff).unwrap_err();
-        match err {
-            TiffError::UnsupportedPhotometric {
-                code: got_code,
-                name,
-            } => {
-                assert_eq!(got_code, code);
-                assert_eq!(name, expected_name);
-                assert!(err.to_string().contains(expected_name));
-            }
-            other => panic!("expected UnsupportedPhotometric for {code}, got {other:?}"),
-        }
-    }
-
-    // Supported photometric interpretations continue to parse cleanly.
-    for code in [0u16, 1, 2, 3, 6] {
-        let tiff = build_minimal_tiff_with_tags(code, None);
-        let idx = parse_cog(&tiff).unwrap_or_else(|e| {
-            panic!("expected supported photometric {code} to parse, got {e:?}")
-        });
-        assert_eq!(idx.full_res().photometric, code);
+        let idx = parse_cog(&tiff)
+            .unwrap_or_else(|e| panic!("photometric {code} should parse, got {e:?}"));
+        assert_eq!(idx.full_res().layout().photometric(), expected);
+        assert_eq!(expected.tiff_code(), code);
     }
 }
 
@@ -877,7 +933,7 @@ fn multipage_tiff_ignores_non_overview_pages_and_keeps_ifd0_pinned() {
         u8_page(64, 64, Some(0), 200),
     ]);
     let idx = parse_cog(&tiff_explicit_zero).unwrap();
-    assert_eq!(idx.ifds.len(), 1);
+    assert_eq!(idx.levels().len(), 1);
     assert_eq!((idx.full_res().width, idx.full_res().height), (256, 256));
 
     // 2. Omitted NewSubfileType (default 0, e.g. GDAL APPEND_SUBDATASET=YES / tifffile)
@@ -885,14 +941,14 @@ fn multipage_tiff_ignores_non_overview_pages_and_keeps_ifd0_pinned() {
     let tiff_absent_smaller =
         build_multipage_tiff(&[u8_page(256, 256, None, 100), u8_page(64, 64, None, 200)]);
     let idx = parse_cog(&tiff_absent_smaller).unwrap();
-    assert_eq!(idx.ifds.len(), 1);
+    assert_eq!(idx.levels().len(), 1);
     assert_eq!((idx.full_res().width, idx.full_res().height), (256, 256));
 
     // 3. Larger second page (omitted NewSubfileType) must never replace IFD 0.
     let tiff_absent_larger =
         build_multipage_tiff(&[u8_page(256, 256, None, 100), u8_page(512, 512, None, 200)]);
     let idx = parse_cog(&tiff_absent_larger).unwrap();
-    assert_eq!(idx.ifds.len(), 1);
+    assert_eq!(idx.levels().len(), 1);
     assert_eq!((idx.full_res().width, idx.full_res().height), (256, 256));
 
     // 4. Page bit (NewSubfileType = 2) and mismatched band count / sample type / aspect ratio
@@ -923,7 +979,7 @@ fn multipage_tiff_ignores_non_overview_pages_and_keeps_ifd0_pinned() {
         u8_page(128, 32, None, 200),
     ]);
     let idx = parse_cog(&tiff_misc_pages).unwrap();
-    assert_eq!(idx.ifds.len(), 1);
+    assert_eq!(idx.levels().len(), 1);
     assert_eq!((idx.full_res().width, idx.full_res().height), (256, 256));
 }
 
@@ -959,13 +1015,13 @@ fn multipage_tiff_accepts_valid_reduced_resolution_overviews_and_masks() {
         },
     ]);
     let idx = parse_cog(&tiff).unwrap();
-    assert_eq!(idx.ifds.len(), 3);
-    assert_eq!((idx.ifds[0].width, idx.ifds[0].height), (256, 256));
-    assert_eq!((idx.ifds[1].width, idx.ifds[1].height), (128, 128));
-    assert_eq!((idx.ifds[2].width, idx.ifds[2].height), (64, 64));
-    assert!(idx.ifds[0].mask_ifd.is_some());
-    assert!(idx.ifds[1].mask_ifd.is_some());
-    assert!(idx.ifds[2].mask_ifd.is_none());
+    assert_eq!(idx.levels().len(), 3);
+    assert_eq!(level(&idx, 0).size(), (256, 256));
+    assert_eq!(level(&idx, 1).size(), (128, 128));
+    assert_eq!(level(&idx, 2).size(), (64, 64));
+    assert!(level(&idx, 0).mask().is_some());
+    assert!(level(&idx, 1).mask().is_some());
+    assert!(level(&idx, 2).mask().is_none());
 
     // Malformed NewSubfileType = 1 IFDs (larger/equal dims, mismatched bands or sample type)
     // are ignored and never replace IFD 0.
@@ -995,7 +1051,7 @@ fn multipage_tiff_accepts_valid_reduced_resolution_overviews_and_masks() {
         },
     ]);
     let idx = parse_cog(&tiff_bad_ovrs).unwrap();
-    assert_eq!(idx.ifds.len(), 1);
+    assert_eq!(idx.levels().len(), 1);
     assert_eq!((idx.full_res().width, idx.full_res().height), (256, 256));
 }
 
@@ -1025,7 +1081,7 @@ fn parse_cog_rejects_unsupported_predictor_for_sample_type() {
     for bad_pred in [0u16, 4, 99] {
         let tiff = build_minimal_predictor_tiff(8, 1, bad_pred, None);
         assert!(
-            matches!(parse_cog(&tiff), Err(TiffError::UnsupportedPredictor(c)) if c == bad_pred),
+            parse_cog(&tiff) == Err(Unsupported::Predictor(bad_pred).into()),
             "expected UnsupportedPredictor({bad_pred})"
         );
     }
@@ -1049,24 +1105,23 @@ fn parse_cog_rejects_unsupported_predictor_for_sample_type() {
         let tiff = build_minimal_predictor_tiff(bps, fmt, 3, None);
         let err = parse_cog(&tiff).unwrap_err();
         match &err {
-            TiffError::UnsupportedPredictorForSampleType {
+            TiffError::Unsupported(Unsupported::PredictorForSampleType {
                 predictor,
                 sample_type,
-                ..
-            } => {
-                assert_eq!(*predictor, 3);
+            }) => {
+                assert_eq!(*predictor, Predictor::FloatingPoint);
                 assert!(
-                    sample_type.contains(expected_type),
-                    "expected {expected_type} in {sample_type}"
+                    sample_type.to_string().starts_with(expected_type),
+                    "expected {expected_type} for {sample_type}"
                 );
             }
             other => panic!(
-                "expected UnsupportedPredictorForSampleType for pred=3 bps={bps} fmt={fmt}, got {other:?}"
+                "expected PredictorForSampleType for pred=3 bps={bps} fmt={fmt}, got {other:?}"
             ),
         }
         let msg = err.to_string();
         assert!(
-            msg.contains("predictor 3") && msg.contains(expected_type),
+            msg.contains("floating-point predictor") && msg.contains(expected_type),
             "error message must name both predictor and sample type: {msg}"
         );
     }
@@ -1076,24 +1131,21 @@ fn parse_cog_rejects_unsupported_predictor_for_sample_type() {
         let tiff = build_minimal_predictor_tiff(bps, 1, 2, None);
         let err = parse_cog(&tiff).unwrap_err();
         match &err {
-            TiffError::UnsupportedPredictorForSampleType {
+            TiffError::Unsupported(Unsupported::PredictorForSampleType {
                 predictor,
                 sample_type,
-                ..
-            } => {
-                assert_eq!(*predictor, 2);
+            }) => {
+                assert_eq!(*predictor, Predictor::HorizontalInt);
                 assert!(
-                    sample_type.contains(expected_bits),
+                    sample_type.to_string().contains(expected_bits),
                     "expected {expected_bits} in {sample_type}"
                 );
             }
-            other => panic!(
-                "expected UnsupportedPredictorForSampleType for pred=2 bps={bps}, got {other:?}"
-            ),
+            other => panic!("expected PredictorForSampleType for pred=2 bps={bps}, got {other:?}"),
         }
         let msg = err.to_string();
         assert!(
-            msg.contains("predictor 2") && msg.contains(expected_bits),
+            msg.contains("horizontal differencing predictor") && msg.contains(expected_bits),
             "error message must name both predictor and bit depth: {msg}"
         );
     }
@@ -1106,8 +1158,8 @@ fn parse_cog_rejects_unsupported_predictor_for_sample_type() {
         assert!(
             matches!(
                 err,
-                TiffError::UnsupportedPredictorForSampleType { predictor, .. }
-                    if predictor == pred
+                TiffError::Unsupported(Unsupported::PredictorForSampleType { predictor, .. })
+                    if predictor.tiff_code() == pred
             ) && err.to_string().contains(expected_bits),
             "expected mask IFD pred={pred} bps={mask_bps} rejection, got {err:?}"
         );
@@ -1135,13 +1187,13 @@ fn parse_cog_rejects_unsupported_predictor_for_sample_type() {
         let idx = parse_cog(&tiff).unwrap_or_else(|e| {
             panic!("expected valid pred={pred} bps={bps} fmt={fmt} to parse, got {e:?}")
         });
-        assert_eq!(idx.full_res().predictor.tiff_code(), pred);
+        assert_eq!(idx.full_res().layout().predictor().tiff_code(), pred);
     }
 }
 
 #[test]
-fn parse_cog_rejects_truncated_header_invalid_magic_and_unsupported_compression() {
-    // Truncated headers -> NeedMoreBytes
+fn parse_cog_rejects_truncated_header_and_invalid_magic_but_reports_unknown_compression() {
+    // Truncated headers -> Truncated
     for truncated in [
         &[][..],
         b"II",
@@ -1151,8 +1203,8 @@ fn parse_cog_rejects_truncated_header_invalid_magic_and_unsupported_compression(
     ] {
         let err = parse_cog(truncated).unwrap_err();
         assert!(
-            matches!(err, TiffError::NeedMoreBytes { .. }),
-            "expected NeedMoreBytes for len={}, got {err:?}",
+            matches!(err, TiffError::Truncated { .. }),
+            "expected Truncated for len={}, got {err:?}",
             truncated.len()
         );
     }
@@ -1173,16 +1225,16 @@ fn parse_cog_rejects_truncated_header_invalid_magic_and_unsupported_compression(
         );
     }
 
-    // Unsupported compression codes -> UnsupportedCompression(code)
-    for bad_comp in [6u16, 32771, 999] {
+    // Unknown compression codes are reported, not rejected: the decoder decides.
+    for other_comp in [6u16, 32771, 999] {
         let buf = crate::fixture::RawTiffBuilder::new(4, 4)
-            .compression(bad_comp)
+            .compression(other_comp)
             .pixels_bytes(vec![0u8; 16])
             .build();
-        let err = parse_cog(&buf).unwrap_err();
-        assert!(
-            matches!(err, TiffError::UnsupportedCompression(c) if c == bad_comp),
-            "expected UnsupportedCompression({bad_comp}), got {err:?}"
+        let idx = parse_cog(&buf).unwrap();
+        assert_eq!(
+            idx.full_res().layout().compression(),
+            Compression::Other(other_comp)
         );
     }
 }
@@ -1229,16 +1281,14 @@ fn parse_cog_big_endian_classic_and_bigtiff_locate_blocks() {
     }
 
     let idx = parse_cog(&be_classic).expect("parse BE classic TIFF");
-    assert_eq!(idx.byte_order, ByteOrder::Big);
-    assert!(!idx.is_bigtiff);
-    assert_eq!(idx.nodata, Some(0.0));
-    assert_eq!(idx.full_res().sample_type, SampleType::Uint16);
+    assert_eq!(idx.byte_order(), ByteOrder::Big);
+    assert_eq!(idx.variant(), TiffVariant::Classic);
+    assert_eq!(idx.nodata().and_then(Nodata::as_f64), Some(0.0));
+    assert_eq!(idx.full_res().layout().sample_type(), SampleType::Uint16);
+    assert_eq!(idx.full_res().layout().byte_order(), ByteOrder::Big);
     assert_eq!(
         idx.full_res().tile(0, 0, 0).unwrap(),
-        TileLocation::Data {
-            offset: u64::from(pixel_off),
-            len: 16
-        }
+        data(u64::from(pixel_off), 16)
     );
     // Sample bytes at the located range are big-endian as declared by the header.
     let start = pixel_off as usize;
@@ -1286,16 +1336,16 @@ fn parse_cog_big_endian_classic_and_bigtiff_locate_blocks() {
     }
 
     let big_idx = parse_cog(&be_big).expect("parse BE BigTIFF");
-    assert_eq!(big_idx.byte_order, ByteOrder::Big);
-    assert!(big_idx.is_bigtiff);
-    assert_eq!(big_idx.nodata, Some(-9999.0));
-    assert_eq!(big_idx.full_res().sample_type, SampleType::Float32);
+    assert_eq!(big_idx.byte_order(), ByteOrder::Big);
+    assert_eq!(big_idx.variant(), TiffVariant::Big);
+    assert_eq!(big_idx.nodata().map(Nodata::raw), Some("-9999"));
+    assert_eq!(
+        big_idx.full_res().layout().sample_type(),
+        SampleType::Float32
+    );
     assert_eq!(
         big_idx.full_res().tile(0, 0, 0).unwrap(),
-        TileLocation::Data {
-            offset: big_pixel_off,
-            len: 32
-        }
+        data(big_pixel_off, 32)
     );
 }
 
@@ -1326,28 +1376,27 @@ fn uncompressed_ycbcr_1x1_parses_and_rejects_unsupported_subsampling_1698() {
     let ycbcr_pixels = [100u8, 128, 128, 76, 85, 255];
     let tiff_1x1 = build_ycbcr_tiff(1, Some([1, 1]), &ycbcr_pixels);
     let idx = parse_cog(&tiff_1x1).expect("1x1 uncompressed YCbCr must parse");
-    assert_eq!(idx.full_res().photometric, 6);
-
-    assert_eq!(idx.full_res().samples_per_pixel, 3);
-    assert!(idx.full_res().layout.ycbcr.is_none());
+    assert_eq!(idx.full_res().layout().photometric(), Photometric::YCbCr);
+    assert_eq!(idx.full_res().layout().samples_per_pixel(), 3);
+    assert!(idx.full_res().layout().ycbcr().is_none());
 
     // 2. Uncompressed YCbCr with explicit 2x2 subsampling OR omitted tag (default [2, 2]) is rejected.
     let tiff_2x2 = build_ycbcr_tiff(1, Some([2, 2]), &ycbcr_pixels);
-    assert!(matches!(
-        parse_cog(&tiff_2x2),
-        Err(TiffError::UnsupportedPhotometric { code: 6, .. })
-    ));
+    assert_eq!(parse_cog(&tiff_2x2), Err(Unsupported::YCbCr.into()));
     let tiff_default = build_ycbcr_tiff(1, None, &ycbcr_pixels);
-    assert!(matches!(
-        parse_cog(&tiff_default),
-        Err(TiffError::UnsupportedPhotometric { code: 6, .. })
-    ));
+    assert_eq!(parse_cog(&tiff_default), Err(Unsupported::YCbCr.into()));
 
     // 3. JPEG YCbCr with omitted/2x2 subsampling continues to parse cleanly.
     let tiff_jpeg = build_ycbcr_tiff(7, Some([2, 2]), &ycbcr_pixels);
     let idx_jpeg = parse_cog(&tiff_jpeg).expect("JPEG YCbCr with 2x2 subsampling must parse");
-    assert_eq!(idx_jpeg.full_res().compression, Compression::Jpeg);
-    assert_eq!(idx_jpeg.full_res().photometric, 6);
+    assert_eq!(
+        idx_jpeg.full_res().layout().compression(),
+        Compression::Jpeg
+    );
+    assert_eq!(
+        idx_jpeg.full_res().layout().photometric(),
+        Photometric::YCbCr
+    );
 }
 
 #[test]
@@ -1391,10 +1440,10 @@ fn uncompressed_ycbcr_1x1_parses_reference_black_white_and_coefficients_1698() {
     let studio_rbw = [(16, 1), (235, 1), (128, 1), (240, 1), (128, 1), (240, 1)];
     let tiff = build_ycbcr_with_tags(&[16, 128, 128, 235, 128, 128], None, Some(studio_rbw));
     let idx = parse_cog(&tiff).expect("parse studio-swing YCbCr");
-    let params = idx
+    let params = *idx
         .full_res()
-        .layout
-        .ycbcr
+        .layout()
+        .ycbcr()
         .expect("non-default YCbCr params retained");
     assert_eq!(params.reference_black_white, studio_rbw);
     assert_eq!(params.coefficients, YCbCrParams::DEFAULT_COEFFICIENTS);
@@ -1402,10 +1451,7 @@ fn uncompressed_ycbcr_1x1_parses_reference_black_white_and_coefficients_1698() {
     // Degenerate ReferenceBlackWhite (refWhite <= refBlack) is cleanly rejected.
     let bad_rbw = [(16, 1), (16, 1), (128, 1), (240, 1), (128, 1), (240, 1)];
     let bad_tiff = build_ycbcr_with_tags(&[16, 128, 128, 235, 128, 128], None, Some(bad_rbw));
-    assert!(matches!(
-        parse_cog(&bad_tiff),
-        Err(TiffError::UnsupportedPhotometric { code: 6, .. })
-    ));
+    assert_eq!(parse_cog(&bad_tiff), Err(Unsupported::YCbCr.into()));
 }
 
 #[test]
@@ -1428,72 +1474,64 @@ fn abbreviated_jpeg_tables_retained_bytes_match_metadata_budget_accounting_1698(
 
     let idx = parse_cog(&buf).expect("parse abbreviated JPEG TIFF");
     let ifd = idx.full_res();
-    let expected_retained = core::mem::size_of::<u64>() // 1 tile offset
-        + core::mem::size_of::<u32>() // 1 tile byte count
-        + 2 * core::mem::size_of::<u16>() // extra_samples in IfdMeta + BlockLayout
-        + 2 * fake_tables.len(); // jpeg_tables in IfdMeta + BlockLayout
-    assert_eq!(ifd.retained_meta_bytes(), expected_retained);
-    assert_eq!(ifd.jpeg_tables.as_deref(), Some(fake_tables.as_slice()));
-    assert_eq!(
-        ifd.layout.jpeg_tables.as_deref(),
-        Some(fake_tables.as_slice())
-    );
+    let expected_retained = core::mem::size_of::<TileEntry>() // 1 tile
+        + core::mem::size_of::<u16>() // extra_samples
+        + fake_tables.len(); // jpeg_tables, stored once
+    assert_eq!(ifd.retained_bytes(), expected_retained);
+    assert_eq!(ifd.layout().jpeg_tables(), Some(fake_tables.as_slice()));
+    assert_eq!(ifd.layout().extra_samples(), &[2]);
 
-    // Seed CogParseState's metadata budget so one JPEG-table copy would fit, but retaining the
-    // second copy in BlockLayout crosses MAX_COG_METADATA_BYTES and fails cleanly.
+    // Seed the retained-metadata budget so the IFD fits exactly, then one byte less.
     let reader = Reader {
         backing: Backing::Contiguous(&buf),
         bo: ByteOrder::Little,
     };
     let (parsed_entries, _next_ifd) =
         parse_ifd_entries(&reader, 8, false).expect("parse IFD entries");
-    let mut exact_state = CogParseState::new();
-    exact_state.total_meta_bytes = MAX_COG_METADATA_BYTES - expected_retained;
+    let limits = ParseLimits::default();
+    let mut exact_state = CogParseState::new(&limits);
+    exact_state.total_meta_bytes = limits.max_metadata_bytes - expected_retained;
     parse_single_ifd(&reader, 8, &parsed_entries, &mut exact_state)
-        .expect("exact retained_meta_bytes budget should succeed");
+        .expect("exact retained-bytes budget should succeed");
 
-    let mut over_state = CogParseState::new();
-    over_state.total_meta_bytes = MAX_COG_METADATA_BYTES - (expected_retained - fake_tables.len());
+    let mut over_state = CogParseState::new(&limits);
+    over_state.total_meta_bytes = limits.max_metadata_bytes - expected_retained + 1;
     let err = parse_single_ifd(&reader, 8, &parsed_entries, &mut over_state)
-        .expect_err("retaining the second JPEG-table copy must cross the metadata budget");
-    assert!(
-        matches!(err, TiffError::Corrupt(msg) if msg.contains("64 MiB limit")),
-        "expected metadata-budget error, got {err:?}"
-    );
+        .expect_err("one byte over must cross the metadata budget");
+    assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
 }
 
 fn parse_single_ifd(
     r: &Reader<'_>,
-    current_ifd_offset: u64,
+    ifd_offset: u64,
     entries: &[TagEntry],
     state: &mut CogParseState,
 ) -> Result<(), TiffError> {
-    let raw = decode_ifd_tags(r, entries, state, state.ifds.is_empty(), None)?;
-    finalize_single_ifd(r.bo, current_ifd_offset, raw, state)
+    let mut missing = Vec::new();
+    let raw = decode_ifd_tags(
+        r,
+        entries,
+        state,
+        state.ifds.is_empty(),
+        ifd_offset,
+        &mut missing,
+    )?;
+    assert!(missing.is_empty());
+    finalize_single_ifd(r.bo, ifd_offset, raw, state)
 }
 
 #[test]
-fn read_nodata_tag_returns_raw_text_or_none() {
+fn nodata_raw_text_is_preserved_verbatim() {
     let with = build_minimal_tiff_with_tags(1, Some("-9999"));
     let idx = parse_cog(&with).unwrap();
-    assert_eq!(
-        read_nodata_tag(&with, &idx).unwrap().as_deref(),
-        Some("-9999")
-    );
-    assert_eq!(
-        read_nodata_tag_at(&with, idx.byte_order, idx.main_ifd_offset, idx.is_bigtiff)
-            .unwrap()
-            .as_deref(),
-        Some("-9999")
-    );
+    assert_eq!(idx.nodata().map(Nodata::raw), Some("-9999"));
 
     let without = build_minimal_tiff_with_tags(1, None);
-    let idx = parse_cog(&without).unwrap();
-    assert_eq!(read_nodata_tag(&without, &idx).unwrap(), None);
+    assert_eq!(parse_cog(&without).unwrap().nodata(), None);
 }
 
 #[test]
-fn main_ifd_offset_tracks_full_res_ifd_when_ifd0_is_mask() {
+fn full_res_offset_and_nodata_come_from_the_image_when_ifd0_is_a_mask() {
     use crate::fixture::RawTiffBuilder;
     let page = |st: Option<u32>, nodata: &str| {
         let mut b = RawTiffBuilder::new(8, 8)
@@ -1507,13 +1545,19 @@ fn main_ifd_offset_tracks_full_res_ifd_when_ifd0_is_mask() {
     };
     let tiff = page(Some(4), "1").page(page(None, "-9999")).build();
     let idx = parse_cog(&tiff).unwrap();
-    assert_eq!(idx.ifds.len(), 1);
-    assert_eq!(idx.main_ifd_offset, idx.ifd_offsets[0]);
-    assert_ne!(idx.main_ifd_offset, 8, "IFD 0 is the mask IFD");
-    assert_eq!(
-        read_nodata_tag(&tiff, &idx).unwrap().as_deref(),
-        Some("-9999")
-    );
+    assert_eq!(idx.levels().len(), 1);
+    assert_ne!(idx.full_res().offset(), 8, "IFD 0 is the mask IFD");
+    let mask = idx.full_res().mask().expect("leading mask attaches");
+    assert_eq!(mask.offset(), 8);
+    assert_eq!(idx.nodata().map(Nodata::raw), Some("-9999"));
+    // The offset really is the image IFD: its entry count matches a re-read.
+    let reader = Reader {
+        backing: Backing::Contiguous(&tiff),
+        bo: ByteOrder::Little,
+    };
+    let (entries, _) = parse_ifd_entries(&reader, idx.full_res().offset(), false).unwrap();
+    assert!(entries.iter().any(|e| e.tag == TAG_GDAL_NODATA));
+    assert!(!entries.iter().any(|e| e.tag == TAG_NEW_SUBFILE_TYPE));
 }
 
 fn sparse_tiff_for_wave_tests() -> Vec<u8> {
@@ -1524,37 +1568,53 @@ fn sparse_tiff_for_wave_tests() -> Vec<u8> {
         .build()
 }
 
+fn level_offsets(index: &CogIndex) -> Vec<u64> {
+    index.levels().map(Ifd::offset).collect()
+}
+
 #[test]
-fn sparse_parse_spans_adjacent_uncoalesced_chunks() {
+fn header_buffer_spans_adjacent_and_overlapping_inserts() {
     let tiff = sparse_tiff_for_wave_tests();
     let expected = parse_cog(&tiff).unwrap();
     for step in [1usize, 3, 7, 16] {
-        let chunks: Vec<(u64, Vec<u8>)> = tiff
-            .chunks(step)
-            .enumerate()
-            .map(|(i, c)| ((i * step) as u64, c.to_vec()))
-            .collect();
-        let got = parse_cog_sparse(&chunks).unwrap_or_else(|e| panic!("step {step}: {e:?}"));
-        assert_eq!(got.ifd_offsets, expected.ifd_offsets, "step {step}");
-        assert_eq!(got.ifds.len(), expected.ifds.len());
-        match parse_cog_sparse_batch(&chunks).unwrap() {
-            SparseParseResult::Complete(_) => {}
-            other => panic!("step {step}: {other:?}"),
+        let mut buf = HeaderBuffer::new();
+        for (i, c) in tiff.chunks(step).enumerate() {
+            buf.insert((i * step) as u64, c);
         }
-        // Overlapping chunks too.
-        let overlapping: Vec<(u64, Vec<u8>)> = chunks
-            .iter()
-            .map(|(o, c)| {
-                let start = o.saturating_sub(2) as usize;
-                (start as u64, tiff[start..(*o as usize + c.len())].to_vec())
-            })
-            .collect();
-        parse_cog_sparse(&overlapping).unwrap();
+        let Parse::Complete(got) = buf.parse(&ParseLimits::default()).unwrap() else {
+            panic!("step {step}: incomplete");
+        };
+        assert_eq!(got, expected, "step {step}");
+
+        // Overlapping inserts, in reverse order.
+        let mut buf = HeaderBuffer::new();
+        for (i, c) in tiff.chunks(step).enumerate().rev() {
+            let o = i * step;
+            let start = o.saturating_sub(2);
+            buf.insert(start as u64, &tiff[start..o + c.len()]);
+        }
+        assert_eq!(
+            buf.parse(&ParseLimits::default()).unwrap(),
+            Parse::Complete(expected.clone())
+        );
     }
 }
 
 #[test]
-fn batch_parse_reports_needs_ranges_not_corrupt_for_out_of_line_dimensions() {
+fn header_buffer_matches_parse_cog_from_any_prefix() {
+    let tiff = sparse_tiff_for_wave_tests();
+    let expected = parse_cog(&tiff).unwrap();
+    for initial in [0usize, 1, 8, 16, 100, tiff.len()] {
+        let (got, rounds) = parse_incrementally(&tiff, initial);
+        assert_eq!(got.unwrap(), expected, "initial {initial}");
+        assert!(rounds <= 4, "initial {initial}: {rounds} rounds");
+    }
+    let (got, rounds) = parse_incrementally(&tiff, tiff.len());
+    assert_eq!((got.unwrap(), rounds), (expected, 0));
+}
+
+#[test]
+fn header_buffer_reports_ranges_for_out_of_line_dimensions_not_corrupt() {
     let mut tiff = sparse_tiff_for_wave_tests();
     // Rewrite ImageWidth as a 2-element LONG array stored out-of-line in an appended tail.
     let ifd = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
@@ -1570,21 +1630,106 @@ fn batch_parse_reports_needs_ranges_not_corrupt_for_out_of_line_dimensions() {
     tiff.extend_from_slice(&16u32.to_le_bytes());
     tiff.extend_from_slice(&16u32.to_le_bytes());
 
-    let head = vec![(0u64, tiff[..tail as usize].to_vec())];
-    match parse_cog_sparse_batch(&head).unwrap() {
-        SparseParseResult::NeedsRanges(r) => assert!(r.iter().any(|&(s, _)| s == u64::from(tail))),
-        other => panic!("expected NeedsRanges, got {other:?}"),
+    let mut buf = HeaderBuffer::new();
+    buf.insert(0, &tiff[..tail as usize]);
+    match buf.parse(&ParseLimits::default()).unwrap() {
+        Parse::Incomplete(r) => {
+            // A scalar read fetches only the first value.
+            assert_eq!(
+                r,
+                vec![ByteRange::new(u64::from(tail), u64::from(tail) + 4).unwrap()]
+            );
+        }
+        other => panic!("expected Incomplete, got {other:?}"),
     }
-    let full = vec![(0u64, tiff.clone())];
-    assert!(matches!(
-        parse_cog_sparse_batch(&full).unwrap(),
-        SparseParseResult::Complete(_)
-    ));
+    buf.insert(u64::from(tail), &tiff[tail as usize..]);
+    let Parse::Complete(index) = buf.parse(&ParseLimits::default()).unwrap() else {
+        panic!("expected Complete");
+    };
+    assert_eq!(index.full_res().size(), (16, 16));
 }
 
 #[test]
-fn attach_rpc_leaves_index_untouched_when_an_overview_affine_is_singular() {
+fn header_buffer_never_reports_truncated_and_honours_limits() {
+    let tiff = sparse_tiff_for_wave_tests();
+    let mut buf = HeaderBuffer::new();
+    assert_eq!(
+        buf.parse(&ParseLimits::default()).unwrap(),
+        Parse::Incomplete(vec![ByteRange::new(0, 8).unwrap()])
+    );
+    buf.insert(0, &tiff);
+    let err = buf.parse(&ParseLimits::new(0, 1 << 20)).unwrap_err();
+    assert!(is_limit(&err, "max_ifds"), "got {err:?}");
+    let err = buf.parse(&ParseLimits::new(16, 16)).unwrap_err();
+    assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
+    assert_eq!(level_offsets(&parse_cog(&tiff).unwrap()).len(), 1);
+}
+
+#[test]
+fn with_rpc_leaves_transforms_alone_on_affine_and_replaces_them_otherwise() {
     use crate::fixture::RawTiffBuilder;
+    let mut v = [0.0f64; 92];
+    v[2] = 32.0;
+    v[3] = 32.0;
+    v[4] = 37.75;
+    v[5] = -122.25;
+    v[6] = 100.0;
+    v[7] = 32.0;
+    v[8] = 32.0;
+    v[9] = 0.01;
+    v[10] = 0.01;
+    v[11] = 100.0;
+    v[12 + 2] = -1.0;
+    v[32] = 1.0;
+    v[52 + 1] = 1.0;
+    v[72] = 1.0;
+    let rpc = Rpc::new(crate::rpc::parse_rpc_tag_50844(&v, false).unwrap()).unwrap();
+
+    // Ungeoreferenced with an overview: every level gets the scaled tangent.
+    let buf = RawTiffBuilder::new(8, 8)
+        .tiled(8, 8)
+        .pixels_bytes(vec![1u8; 64])
+        .overview(
+            RawTiffBuilder::new(4, 4)
+                .tiled(4, 4)
+                .pixels_bytes(vec![1u8; 16]),
+        )
+        .build();
+    let plain = parse_cog(&buf).unwrap();
+    assert_eq!(plain.georef(), GeorefSource::None);
+    assert_eq!(plain.rpc(), &RpcState::Absent);
+    assert!(plain.levels().all(|l| l.transform().is_none()));
+    let with = plain.with_rpc(rpc.clone()).unwrap();
+    assert_eq!(with.georef(), GeorefSource::Rpc);
+    let res: Vec<f64> = with
+        .levels()
+        .map(|l| l.transform().unwrap().resolution().0)
+        .collect();
+    assert_eq!(res.len(), 2);
+    assert!((res[1] / res[0] - 2.0).abs() < 1e-12, "{res:?}");
+    assert_eq!(
+        with.full_res().transform().unwrap().affine(),
+        rpc.tangent_affine()
+    );
+
+    // Affine-georeferenced: transforms unchanged, RPC recorded.
+    let geo = parse_cog(
+        &RawTiffBuilder::new(4, 4)
+            .geo_4326(10.0, 50.0, 0.5)
+            .pixels_bytes(vec![1u8; 16])
+            .build(),
+    )
+    .unwrap();
+    assert_eq!(geo.georef(), GeorefSource::Affine);
+    let before = geo.full_res().transform().cloned();
+    let geo = geo.with_rpc(rpc.clone()).unwrap();
+    assert_eq!(geo.georef(), GeorefSource::Affine);
+    assert_eq!(geo.full_res().transform().cloned(), before);
+    assert_eq!(geo.rpc().valid(), Some(&rpc));
+}
+
+#[test]
+fn with_rpc_rejects_a_singular_overview_without_partial_update() {
     let mut v = [0.0f64; 92];
     v[2] = 32.0;
     v[3] = 32.0;
@@ -1600,41 +1745,59 @@ fn attach_rpc_leaves_index_untouched_when_an_overview_affine_is_singular() {
     v[32] = 1.0;
     v[52 + 1] = 1.0;
     v[72] = 1.0;
-    let rpc_buf = RawTiffBuilder::new(4, 4)
-        .rpc(v.to_vec())
-        .pixels_bytes(vec![1u8; 16])
-        .build();
-    let rpc = *parse_cog(&rpc_buf).unwrap().rpc.expect("parsed RPC");
-    assert!(rpc.nominal_tangent_affine().is_some());
+    let rpc = Rpc::new(crate::rpc::parse_rpc_tag_50844(&v, false).unwrap()).unwrap();
 
-    let buf = RawTiffBuilder::new(4, 4)
-        .pixels_bytes(vec![1u8; 16])
+    let mut base = crate::fixture::IfdBuilder::new(1, 1)
+        .pixel_to_crs(None)
         .build();
-    let mut index = parse_cog(&buf).unwrap();
-    let mut base = index.ifds[0].clone();
     base.width = 1;
-    base.height = 1;
     let mut huge = base.clone();
     huge.width = u32::MAX;
     huge.height = u32::MAX;
-    index.ifds = vec![base, huge].into();
-    let before: Vec<_> = index
-        .ifds
-        .iter()
-        .map(|i| (i.pixel_to_crs, i.crs_to_pixel))
-        .collect();
+    let index = crate::fixture::CogIndexBuilder::new(base)
+        .overview(huge)
+        .georef(GeorefSource::None)
+        .build();
+    let snapshot = index.clone();
+    assert_eq!(
+        index.clone().with_rpc(rpc).unwrap_err(),
+        TiffError::InvalidRpc
+    );
+    // `with_rpc` consumed only the clone; the original is untouched by construction.
+    assert_eq!(index, snapshot);
+}
 
-    index.attach_rpc(rpc);
-
-    assert!(index.rpc.is_none());
-    assert_ne!(index.georef(), crate::Georef::RpcOnly);
-    assert!(index.has_unusable_rpc());
-    let after: Vec<_> = index
-        .ifds
-        .iter()
-        .map(|i| (i.pixel_to_crs, i.crs_to_pixel))
-        .collect();
-    assert_eq!(before, after);
+#[test]
+fn scale_offset_and_band_metadata_come_from_gdal_metadata() {
+    let xml = concat!(
+        "<GDALMetadata>",
+        "<Item name=\"SCALE\" sample=\"1\">0.5</Item>",
+        "<Item name=\"OFFSET\" sample=\"1\">-3</Item>",
+        "<Item name=\"DESCRIPTION\" sample=\"0\">red</Item>",
+        "<Item name=\"UNITS\" sample=\"2\">m</Item>",
+        "</GDALMetadata>"
+    );
+    let buf = crate::fixture::RawTiffBuilder::new(4, 4)
+        .bands(3)
+        .photometric(2)
+        .gdal_metadata(xml)
+        .tiled(4, 4)
+        .pixels_bytes(vec![0u8; 4 * 4 * 3])
+        .build();
+    let idx = parse_cog(&buf).unwrap();
+    assert_eq!(idx.bands().len(), 3);
+    let b0 = idx.band(0).unwrap();
+    assert_eq!(
+        (b0.scale(), b0.offset(), b0.description()),
+        (1.0, 0.0, "red")
+    );
+    let b1 = idx.band(1).unwrap();
+    assert_eq!((b1.scale(), b1.offset()), (0.5, -3.0));
+    assert_eq!(
+        idx.band(2).unwrap().metadata(),
+        &[("UNITS".to_string(), "m".to_string())]
+    );
+    assert!(idx.band(3).is_none());
 }
 
 #[test]
@@ -1653,12 +1816,9 @@ fn duplicate_sub_ifds_tag_is_rejected() {
     buf.extend_from_slice(&0u32.to_le_bytes());
     for err in [
         parse_cog(&buf).unwrap_err(),
-        gtg::parse_grid_ifds(&buf).unwrap_err(),
+        gtg::parse_grids(&buf, &ParseLimits::default()).unwrap_err(),
     ] {
-        assert!(
-            matches!(err, TiffError::Corrupt("duplicate TIFF tag in IFD")),
-            "got {err:?}"
-        );
+        assert!(is_corrupt(&err, "duplicate TIFF tag in IFD"), "got {err:?}");
     }
 }
 
@@ -1677,18 +1837,17 @@ fn index_finalization_charges_per_band_bytes() {
         bo: ByteOrder::Little,
     };
     let (entries, _) = parse_ifd_entries(&reader, 8, false).unwrap();
-    let need = per_band_bytes(3);
+    let need = 3 * core::mem::size_of::<BandInfo>();
+    let limits = ParseLimits::default();
 
-    let mut exact = CogParseState::new();
+    let mut exact = CogParseState::new(&limits);
     parse_single_ifd(&reader, 8, &entries, &mut exact).unwrap();
-    exact.total_meta_bytes = MAX_COG_METADATA_BYTES - need;
+    exact.total_meta_bytes = limits.max_metadata_bytes - need;
     exact.charge_index_finalization().expect("exact fit");
 
-    let mut over = CogParseState::new();
+    let mut over = CogParseState::new(&limits);
     parse_single_ifd(&reader, 8, &entries, &mut over).unwrap();
-    over.total_meta_bytes = MAX_COG_METADATA_BYTES - need + 1;
-    assert!(matches!(
-        over.charge_index_finalization(),
-        Err(TiffError::Corrupt(msg)) if msg.contains("metadata budget")
-    ));
+    over.total_meta_bytes = limits.max_metadata_bytes - need + 1;
+    let err = over.charge_index_finalization().unwrap_err();
+    assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
 }

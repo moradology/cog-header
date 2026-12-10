@@ -1,24 +1,29 @@
 //! Zero-unsafe, sans-IO, codec-free Classic TIFF / BigTIFF / Cloud Optimized GeoTIFF (COG)
 //! header and IFD parser.
 //!
-//! This crate never performs I/O and never decodes pixels. It turns header bytes into
-//! [`CogIndex`] / [`IfdMeta`] metadata (dimensions, sample type, tile byte ranges, geotransform,
-//! GeoKeys, GCPs, RPC00B, GDAL metadata) so that *you* decide how to fetch tiles and which codec
-//! decodes them. It builds for `wasm32-unknown-unknown`.
+//! This crate never performs I/O and never decodes pixels. It turns header bytes into a
+//! [`CogIndex`] (dimensions, sample type, tile byte ranges, pixel ↔ CRS transforms, GeoKeys,
+//! GCPs, RPC00B, GDAL metadata) so that *you* decide how to fetch tiles and which codec decodes
+//! them. It builds for `wasm32-unknown-unknown`.
 //!
 //! | Operation | Where |
 //! |---|---|
-//! | Parse from a contiguous buffer | [`parse_cog`] |
-//! | Parse from sparse Range GETs (one RTT per round) | [`parse_cog_sparse`], [`parse_cog_sparse_batch`] |
-//! | Locate a tile's bytes | [`IfdMeta::tile`], [`TileLocation`] |
+//! | Parse a contiguous prefix | [`parse_cog`] |
+//! | Parse incrementally from Range GETs | [`HeaderBuffer`], [`Parse`] |
+//! | Parse every grid of a PROJ GTG file | [`parse_grids`], [`Grid`] |
+//! | Resource limits | [`ParseLimits`] |
+//! | Levels, tiles and their bytes | [`CogIndex::levels`], [`Ifd::tile`], [`TileLocation`] |
+//! | Pixel ↔ CRS | [`Ifd::transform`], [`PixelTransform`], [`GeorefSource`] |
 //! | CRS / EPSG | [`CogIndex::epsg`], [`GeoKeys`] |
-//! | GCPs | [`fit_gcps`], [`GcpPoly`], [`GcpFit`] |
-//! | RPC00B (tag 50844, `.RPB`) | [`rpc::parse_rpc_tag_50844`], [`rpc::parse_rpc_rpb`], [`RpcCoeffs`] |
+//! | Nodata, scale/offset, band metadata | [`CogIndex::nodata`], [`CogIndex::band`] |
+//! | GCPs | [`fit_gcps`], [`GcpFit`], [`GcpPoly`] |
+//! | RPC00B (tag 50844, GDAL `RPC` domain, `.RPB`) | [`CogIndex::rpc`], [`Rpc`], [`rpc`] |
+//! | Tag and field-type IDs | [`tags`] |
 //!
 //! # Example
 //!
 //! ```
-//! use cog_header::{parse_cog, TiffError};
+//! use cog_header::{TileLocation, TiffError, parse_cog};
 //!
 //! // Minimal 2x2 uncompressed little-endian TIFF, one strip.
 //! fn tiny_tiff() -> Vec<u8> {
@@ -49,10 +54,13 @@
 //! let bytes = tiny_tiff();
 //! let index = parse_cog(&bytes)?;
 //! let ifd = index.full_res();
-//! assert_eq!((ifd.width, ifd.height), (2, 2));
+//! assert_eq!(ifd.size(), (2, 2));
+//! let TileLocation::Data(range) = ifd.tile(0, 0, 0)? else {
+//!     unreachable!("the strip has bytes");
+//! };
+//! assert_eq!((range.start(), range.len()), (110, 4));
 //! # Ok::<(), TiffError>(())
 //! ```
-
 //!
 //! # Cargo features
 //!
@@ -80,8 +88,8 @@ mod prelude {
     };
 }
 
-mod math;
-
+mod buffer;
+mod error;
 #[cfg(test)]
 #[allow(dead_code)]
 mod fixture;
@@ -89,20 +97,23 @@ mod fixture;
 #[allow(dead_code)]
 mod fixture_gtg;
 mod gdal_meta;
-pub mod geo;
-/// TIFF / BigTIFF header and IFD parsing (contiguous and sparse), plus GTG multi-grid traversal.
-pub mod parser;
+mod geo;
+mod index;
+mod math;
+mod parser;
 pub mod rpc;
 pub mod tags;
-pub mod types;
+mod types;
 
-pub use geo::{Affine2D, GcpFit, GcpPoly, GeoKeys, RpcCoeffs, fit_gcps};
-pub use parser::gtg::{GridIfd, GridLimits, parse_grid_ifds, parse_grid_ifds_with_limits};
-pub use parser::{
-    SparseParseResult, parse_cog, parse_cog_sparse, parse_cog_sparse_batch, parse_gdal_nodata,
-    read_nodata_tag, read_nodata_tag_at,
+pub use buffer::{HeaderBuffer, Parse, ParseLimits};
+pub use error::{ErrorKind, TiffError, Unsupported};
+pub use geo::{
+    Affine2D, GcpFit, GcpPoly, GeoKeys, PixelTransform, PolyOrder, Rpc, RpcCoeffs, fit_gcps,
 };
+pub use index::{Band, CogIndex, GeorefSource, Nodata, NodataValue, RpcState};
+pub use parser::gtg::{Grid, parse_grids};
+pub use parser::parse_cog;
 pub use types::{
-    BlockLayout, ByteOrder, CogIndex, Compression, ErrorKind, Georef, IfdMeta, MaskBlockLayout,
-    MaskIfdMeta, PlanarConfig, Predictor, SampleType, TiffError, TileLocation, YCbCrParams,
+    BlockLayout, ByteOrder, ByteRange, Chunking, Compression, Ifd, MaskBlockLayout, MaskIfd,
+    Photometric, PlanarConfig, Predictor, SampleType, TiffVariant, TileLocation, YCbCrParams,
 };

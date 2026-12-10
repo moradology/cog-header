@@ -1,30 +1,13 @@
-//! RPC00B / RPC00A metadata parsers (GeoTIFF Tag 50844, GDAL `RPC` domain XML items, and `.RPB`
-//! sidecar text files).
+//! RPC00B / RPC00A metadata parsers: GeoTIFF tag 50844, GDAL `RPC` domain items, and `.RPB`
+//! sidecar text.
 //!
-//! Plain data [`RpcCoeffs`] (with validation and tangent-affine math) lives in [`crate::geo`].
+//! The parsers check syntax only (every required field present and finite where parsed);
+//! [`crate::Rpc::new`] validates the model before an index will accept it.
 
 #[allow(unused_imports)]
 use crate::prelude::*;
 
-pub use crate::geo::RpcCoeffs;
-
-/// Validate an [`RpcCoeffs`] struct (delegates to [`RpcCoeffs::is_valid`]).
-#[inline]
-pub fn rpc_is_valid(rpc: &RpcCoeffs) -> bool {
-    rpc.is_valid()
-}
-
-/// Compute a 1st-order tangent [`crate::geo::Affine2D`] (delegates to [`RpcCoeffs::nominal_tangent_affine`]).
-#[inline]
-pub fn rpc_nominal_tangent_affine(rpc: &RpcCoeffs) -> Option<crate::geo::Affine2D> {
-    rpc.nominal_tangent_affine()
-}
-
-/// Nominal full-resolution GSD in degrees/pixel (delegates to [`RpcCoeffs::nominal_deg_per_px`]).
-#[inline]
-pub fn rpc_nominal_deg_per_px(rpc: &RpcCoeffs) -> Option<(f64, f64)> {
-    rpc.nominal_deg_per_px()
-}
+use crate::geo::RpcCoeffs;
 
 /// RPC00A -> RPC00B permutation: `rpc00b[i] = rpc00a[RPC00A_TO_B[i]]`.
 const RPC00A_TO_B: [usize; 20] = [
@@ -60,12 +43,13 @@ fn parse_coeff_20(s: &str) -> Option<[f64; 20]> {
 }
 
 /// Parse a GDAL-style boolean flag: `yes`, `true` (case-insensitive) or `1` are `true`.
-pub fn parse_bool_flag(s: &str) -> bool {
+pub(crate) fn parse_bool_flag(s: &str) -> bool {
     let t = s.trim();
     t.eq_ignore_ascii_case("yes") || t.eq_ignore_ascii_case("true") || t == "1"
 }
 
-/// Parse the 92-double `RPCCoefficientTag` (TIFF Tag 50844) layout.
+/// Parse the 92-double `RPCCoefficientTag` (TIFF tag 50844) layout; `None` unless `vals` has
+/// exactly 92 values.
 pub fn parse_rpc_tag_50844(vals: &[f64], pixel_is_area: bool) -> Option<RpcCoeffs> {
     if vals.len() != 92 {
         return None;
@@ -78,7 +62,7 @@ pub fn parse_rpc_tag_50844(vals: &[f64], pixel_is_area: bool) -> Option<RpcCoeff
     line_den_coeff.copy_from_slice(&vals[32..52]);
     samp_num_coeff.copy_from_slice(&vals[52..72]);
     samp_den_coeff.copy_from_slice(&vals[72..92]);
-    let rpc = RpcCoeffs {
+    Some(RpcCoeffs {
         err_bias: vals[0],
         err_rand: vals[1],
         line_off: vals[2],
@@ -96,8 +80,7 @@ pub fn parse_rpc_tag_50844(vals: &[f64], pixel_is_area: bool) -> Option<RpcCoeff
         samp_num_coeff,
         samp_den_coeff,
         pixel_is_area,
-    };
-    rpc_is_valid(&rpc).then_some(rpc)
+    })
 }
 
 #[derive(Default)]
@@ -183,7 +166,7 @@ impl RpcBuilder {
                 permute_rpc00a_to_b(coeffs);
             }
         }
-        let rpc = RpcCoeffs {
+        Some(RpcCoeffs {
             err_bias: self.err_bias,
             err_rand: self.err_rand,
             line_off: self.line_off?,
@@ -201,12 +184,12 @@ impl RpcBuilder {
             samp_num_coeff: sn,
             samp_den_coeff: sd,
             pixel_is_area,
-        };
-        rpc_is_valid(&rpc).then_some(rpc)
+        })
     }
 }
 
-/// Parse `GDAL_METADATA` (Tag 42112) `domain="RPC"` `(name, value)` items.
+/// Parse `GDAL_METADATA` (tag 42112) `domain="RPC"` `(name, value)` items; `None` when a
+/// required item is missing or unparseable.
 pub fn parse_rpc_gdal_metadata_items(
     items: &[(&str, &str)],
     mut pixel_is_area: bool,
@@ -229,7 +212,8 @@ pub fn parse_rpc_gdal_metadata_items(
     b.finish(pixel_is_area, false)
 }
 
-/// Parse a `.RPB` sidecar text file (DigitalGlobe / Maxar / Planet `RPC00B` or `RPC00A`).
+/// Parse a `.RPB` sidecar text file (DigitalGlobe / Maxar / Planet `RPC00B` or `RPC00A`);
+/// `None` when a required field is missing or unparseable.
 pub fn parse_rpc_rpb(text: &str) -> Option<RpcCoeffs> {
     let mut is_rpc00a = false;
     let mut b = RpcBuilder::default();

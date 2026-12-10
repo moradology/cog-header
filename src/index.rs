@@ -1,0 +1,369 @@
+//! [`CogIndex`], the parsed result, with its georeferencing ([`GeorefSource`], [`RpcState`]),
+//! nodata ([`Nodata`]), and per-band ([`Band`]) metadata.
+
+#[allow(unused_imports)]
+use crate::prelude::*;
+
+use core::iter::FusedIterator;
+
+use crate::error::TiffError;
+use crate::geo::{GeoKeys, PixelTransform, Rpc};
+use crate::types::{ByteOrder, Ifd, TiffVariant};
+
+/// Where the full-resolution image's pixel ↔ CRS transform comes from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum GeorefSource {
+    /// `ModelPixelScale` + `ModelTiepoint`, or `ModelTransformation`.
+    Affine,
+    /// A fit to ground control points (`ModelTiepoint` with three or more points).
+    Gcp {
+        /// Maximum residual of the fit, in pixels.
+        residual_px: f64,
+    },
+    /// Only an RPC00B camera model: [`Ifd::transform`] is its tangent affine (an
+    /// approximation), and [`CogIndex::rpc`] is [`RpcState::Valid`].
+    Rpc,
+    /// Not georeferenced: [`Ifd::transform`] is `None`.
+    None,
+}
+
+/// RPC00B metadata found in the file (tag 50844 or the `GDAL_METADATA` `RPC` domain) or
+/// attached with [`CogIndex::with_rpc`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum RpcState {
+    /// No RPC metadata.
+    Absent,
+    /// RPC metadata is present but incomplete or fails [`Rpc::new`] validation.
+    Invalid,
+    /// A validated camera model.
+    Valid(Box<Rpc>),
+}
+
+impl RpcState {
+    /// The validated model, if any.
+    #[inline]
+    pub fn valid(&self) -> Option<&Rpc> {
+        match self {
+            Self::Valid(rpc) => Some(rpc),
+            Self::Absent | Self::Invalid => None,
+        }
+    }
+}
+
+/// Numeric value of a `GDAL_NODATA` tag.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NodataValue {
+    /// An integer in `i64` range (exact).
+    Int(i64),
+    /// An integer above `i64::MAX` (exact).
+    UInt(u64),
+    /// Anything else with a C-`strtod` numeric prefix, including `nan` and `inf`.
+    Float(f64),
+}
+
+/// The `GDAL_NODATA` tag (42113) of the full-resolution image: the raw text plus its value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Nodata {
+    pub(crate) raw: String,
+    pub(crate) value: Option<NodataValue>,
+}
+
+impl Nodata {
+    /// Parse a tag value the way GDAL does; `None` when `raw` is empty after trimming.
+    pub(crate) fn parse(raw: String) -> Option<Self> {
+        let clean = raw.split('\0').next().unwrap_or("").trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let value = if let Ok(v) = clean.parse::<i64>() {
+            Some(NodataValue::Int(v))
+        } else if let Ok(v) = clean.parse::<u64>() {
+            Some(NodataValue::UInt(v))
+        } else {
+            crate::parser::parse_gdal_nodata(clean).map(NodataValue::Float)
+        };
+        Some(Self { raw, value })
+    }
+
+    /// The tag text exactly as stored (NUL-trimmed and whitespace-trimmed), e.g. `"-9999"`.
+    #[inline]
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    /// The numeric value, `None` when the text has no numeric prefix (e.g. `"none"`).
+    #[inline]
+    pub fn value(&self) -> Option<NodataValue> {
+        self.value
+    }
+
+    /// The value as `f64` (inexact for integers beyond 2^53).
+    #[inline]
+    pub fn as_f64(&self) -> Option<f64> {
+        Some(match self.value? {
+            NodataValue::Int(v) => v as f64,
+            NodataValue::UInt(v) => v as f64,
+            NodataValue::Float(v) => v,
+        })
+    }
+
+    /// The exact value as `i64`, `None` for floats and out-of-range integers.
+    #[inline]
+    pub fn as_i64(&self) -> Option<i64> {
+        match self.value? {
+            NodataValue::Int(v) => Some(v),
+            NodataValue::UInt(v) => i64::try_from(v).ok(),
+            NodataValue::Float(_) => None,
+        }
+    }
+
+    /// The exact value as `u64`, `None` for floats and negative integers.
+    #[inline]
+    pub fn as_u64(&self) -> Option<u64> {
+        match self.value? {
+            NodataValue::Int(v) => u64::try_from(v).ok(),
+            NodataValue::UInt(v) => Some(v),
+            NodataValue::Float(_) => None,
+        }
+    }
+}
+
+/// Per-band storage behind [`Band`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BandInfo {
+    pub(crate) scale: f64,
+    pub(crate) offset: f64,
+    pub(crate) description: String,
+    pub(crate) metadata: Vec<(String, String)>,
+}
+
+impl Default for BandInfo {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            offset: 0.0,
+            description: String::new(),
+            metadata: Vec::new(),
+        }
+    }
+}
+
+/// One band's `GDAL_METADATA`: scale, offset, description, and `sample="N"` items.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Band<'a> {
+    info: &'a BandInfo,
+}
+
+impl<'a> Band<'a> {
+    /// `SCALE` (default `1.0`): `physical = raw * scale + offset`.
+    #[inline]
+    pub fn scale(self) -> f64 {
+        self.info.scale
+    }
+
+    /// `OFFSET` (default `0.0`).
+    #[inline]
+    pub fn offset(self) -> f64 {
+        self.info.offset
+    }
+
+    /// `DESCRIPTION`, empty when absent.
+    #[inline]
+    pub fn description(self) -> &'a str {
+        &self.info.description
+    }
+
+    /// Other `(name, value)` items for this band, in file order.
+    #[inline]
+    pub fn metadata(self) -> &'a [(String, String)] {
+        &self.info.metadata
+    }
+}
+
+/// Complete parsed metadata of a TIFF / COG: the full-resolution image, its overviews, and
+/// file-level georeferencing and band metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CogIndex {
+    pub(crate) byte_order: ByteOrder,
+    pub(crate) variant: TiffVariant,
+    pub(crate) full_res: Ifd,
+    /// Sorted from finest to coarsest.
+    pub(crate) overviews: Box<[Ifd]>,
+    pub(crate) georef: GeorefSource,
+    pub(crate) rpc: RpcState,
+    pub(crate) geo_keys: GeoKeys,
+    pub(crate) nodata: Option<Nodata>,
+    /// One entry per band of `full_res`.
+    pub(crate) bands: Box<[BandInfo]>,
+    pub(crate) color_map: Option<Box<[[u8; 4]]>>,
+}
+
+impl CogIndex {
+    /// File byte order.
+    #[inline]
+    pub fn byte_order(&self) -> ByteOrder {
+        self.byte_order
+    }
+
+    /// Classic TIFF or BigTIFF.
+    #[inline]
+    pub fn variant(&self) -> TiffVariant {
+        self.variant
+    }
+
+    /// The full-resolution image IFD (not necessarily the first IFD in the file: a leading mask
+    /// IFD is skipped).
+    #[inline]
+    pub fn full_res(&self) -> &Ifd {
+        &self.full_res
+    }
+
+    /// Reduced-resolution IFDs, finest first.
+    #[inline]
+    pub fn overviews(&self) -> &[Ifd] {
+        &self.overviews
+    }
+
+    /// [`Self::full_res`] followed by [`Self::overviews`].
+    #[inline]
+    pub fn levels(&self) -> impl ExactSizeIterator<Item = &Ifd> + DoubleEndedIterator + '_ {
+        Levels {
+            first: Some(&self.full_res),
+            rest: self.overviews.iter(),
+        }
+    }
+
+    /// Where the pixel ↔ CRS transforms come from.
+    #[inline]
+    pub fn georef(&self) -> GeorefSource {
+        self.georef
+    }
+
+    /// RPC00B metadata state.
+    #[inline]
+    pub fn rpc(&self) -> &RpcState {
+        &self.rpc
+    }
+
+    /// Decoded GeoKey directory of the full-resolution image.
+    #[inline]
+    pub fn geo_keys(&self) -> &GeoKeys {
+        &self.geo_keys
+    }
+
+    /// Canonical EPSG code from [`Self::geo_keys`], or `None` when the CRS is user-defined
+    /// (`32767`), unspecified (`0` or absent), or a custom projection.
+    ///
+    /// A user-defined projected CRS returns `None` rather than its base `geographic_type`, and a
+    /// projected model without `projected_cs_type` does not fall back to it either.
+    pub fn epsg(&self) -> Option<u16> {
+        const USER_DEFINED: u16 = 32767;
+        let gk = &self.geo_keys;
+        if let Some(pcs) = gk.projected_cs_type {
+            return (pcs != 0 && pcs != USER_DEFINED).then_some(pcs);
+        }
+        if gk.model_type == Some(1) {
+            return None;
+        }
+        if gk.geographic_type == Some(4326) && gk.vertical_type == Some(4979) {
+            return Some(4979);
+        }
+        gk.geographic_type
+            .filter(|&gcs| gcs != 0 && gcs != USER_DEFINED)
+    }
+
+    /// `GDAL_NODATA` of the full-resolution image. `None` means no tag (NaN samples are still
+    /// conventionally treated as nodata by GDAL).
+    #[inline]
+    pub fn nodata(&self) -> Option<&Nodata> {
+        self.nodata.as_ref()
+    }
+
+    /// Metadata of 0-based band `i`, `None` past the last band.
+    #[inline]
+    pub fn band(&self, i: usize) -> Option<Band<'_>> {
+        self.bands.get(i).map(|info| Band { info })
+    }
+
+    /// Metadata of every band, in order.
+    #[inline]
+    pub fn bands(&self) -> impl ExactSizeIterator<Item = Band<'_>> + '_ {
+        self.bands.iter().map(|info| Band { info })
+    }
+
+    /// Palette as RGBA `[r, g, b, 255]` entries: the `ColorMap` tag (320), or a synthesized
+    /// inverted grayscale ramp for ≤8-bit single-band `MinIsWhite` images.
+    #[inline]
+    pub fn color_map(&self) -> Option<&[[u8; 4]]> {
+        self.color_map.as_deref()
+    }
+
+    /// Attach a validated RPC model (from a `.RPB` sidecar or STAC `rpc:*`).
+    ///
+    /// With [`GeorefSource::Affine`] or [`GeorefSource::Gcp`] the transforms are unchanged and
+    /// only [`Self::rpc`] is replaced. Otherwise every level's transform becomes the RPC tangent
+    /// affine (scaled per overview) and [`Self::georef`] becomes [`GeorefSource::Rpc`].
+    ///
+    /// # Errors
+    ///
+    /// [`TiffError::InvalidRpc`] if a scaled tangent affine is singular; all transforms are
+    /// computed before anything is replaced.
+    pub fn with_rpc(mut self, rpc: Rpc) -> Result<Self, TiffError> {
+        if matches!(self.georef, GeorefSource::Affine | GeorefSource::Gcp { .. }) {
+            self.rpc = RpcState::Valid(Box::new(rpc));
+            return Ok(self);
+        }
+        let base =
+            PixelTransform::from_affine(rpc.tangent_affine()).ok_or(TiffError::InvalidRpc)?;
+        let (bw, bh) = self.full_res.size();
+        let scaled = |ifd: &Ifd| {
+            let (w, h) = ifd.size();
+            base.scaled(
+                f64::from(bw.max(1)) / f64::from(w.max(1)),
+                f64::from(bh.max(1)) / f64::from(h.max(1)),
+            )
+            .ok_or(TiffError::InvalidRpc)
+        };
+        let overview_transforms = self
+            .overviews
+            .iter()
+            .map(scaled)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.full_res.transform = Some(base);
+        for (ifd, t) in self.overviews.iter_mut().zip(overview_transforms) {
+            ifd.transform = Some(t);
+        }
+        self.georef = GeorefSource::Rpc;
+        self.rpc = RpcState::Valid(Box::new(rpc));
+        Ok(self)
+    }
+}
+
+/// Iterator behind [`CogIndex::levels`].
+struct Levels<'a> {
+    first: Option<&'a Ifd>,
+    rest: core::slice::Iter<'a, Ifd>,
+}
+
+impl<'a> Iterator for Levels<'a> {
+    type Item = &'a Ifd;
+
+    fn next(&mut self) -> Option<&'a Ifd> {
+        self.first.take().or_else(|| self.rest.next())
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = usize::from(self.first.is_some()) + self.rest.len();
+        (n, Some(n))
+    }
+}
+
+impl DoubleEndedIterator for Levels<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.rest.next_back().or_else(|| self.first.take())
+    }
+}
+
+impl ExactSizeIterator for Levels<'_> {}
+impl FusedIterator for Levels<'_> {}

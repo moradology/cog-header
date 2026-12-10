@@ -1,91 +1,78 @@
-//! Multi-grid PROJ GeoTIFF (GTG) layouts (#789): every grid IFD, whether chained from the
-//! header or nested through `SubIFDs` (tag 330), parsed as its own single-image index.
+//! Multi-grid PROJ GeoTIFF (GTG) layouts: every grid IFD, whether chained from the header or
+//! nested through `SubIFDs` (tag 330), parsed as its own single-image index.
 //!
 //! Unlike [`super::parse_cog`], nothing here treats later IFDs as overviews: each grid keeps
-//! its own geotransform, GeoKeys, and `GDAL_METADATA`, and nesting is reported via `parent`.
+//! its own transform, GeoKeys, and `GDAL_METADATA`, and nesting is reported via
+//! [`Grid::parent`].
 
 #[allow(unused_imports)]
 use crate::prelude::*;
 
 use super::{
-    Backing, CogParseState, MAX_COG_METADATA_BYTES, decode_ifd_tags, finalize_cog_index,
-    finalize_single_ifd, parse_ifd_entries, parse_tiff_header,
+    Backing, CogParseState, decode_ifd_tags, finalize_cog_index, finalize_single_ifd,
+    parse_ifd_entries, parse_tiff_header,
 };
+use crate::buffer::ParseLimits;
+use crate::error::{Fault, TiffError};
+use crate::index::CogIndex;
 use crate::tags::TAG_SUB_IFDS;
-use crate::types::{CogIndex, TiffError};
-
-/// Upper bound on grid IFDs in one file (chained plus nested).
-const MAX_GRID_IFDS: usize = 4096;
-
-/// Resource limits for [`parse_grid_ifds_with_limits`].
-///
-/// Both limits apply to the *whole* traversal, not to each grid: `max_grid_ifds` bounds visited
-/// plus pending IFDs (so a single `SubIFDs` tag claiming millions of children is rejected before
-/// any child offset is materialized), and `max_metadata_bytes` bounds the decoded tag bytes and
-/// the retained metadata of every returned grid combined.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub struct GridLimits {
-    /// Maximum number of IFDs (visited plus queued) in one traversal. Default: 4096.
-    pub max_grid_ifds: usize,
-    /// Aggregate decoded / retained metadata byte budget across all grids. Default: 64 MiB.
-    pub max_metadata_bytes: usize,
-}
-
-impl GridLimits {
-    /// Limits with explicit values (useful for tests and fuzzing with small budgets).
-    #[must_use]
-    pub const fn new(max_grid_ifds: usize, max_metadata_bytes: usize) -> Self {
-        Self {
-            max_grid_ifds,
-            max_metadata_bytes,
-        }
-    }
-}
-
-impl Default for GridLimits {
-    fn default() -> Self {
-        Self::new(MAX_GRID_IFDS, MAX_COG_METADATA_BYTES)
-    }
-}
 
 /// One grid image of a GTG file.
-#[derive(Debug, Clone)]
-pub struct GridIfd {
-    /// Single-IFD index for this grid (its own georeference, GeoKeys, band metadata, nodata).
-    pub index: CogIndex,
-    /// Raw `GDAL_METADATA` XML of this IFD.
-    pub gdal_metadata: Option<String>,
+#[derive(Debug, Clone, PartialEq)]
+pub struct Grid {
+    index: CogIndex,
+    gdal_metadata: Option<String>,
+    parent: Option<usize>,
+}
+
+impl Grid {
+    /// Single-image index for this grid (its own transform, GeoKeys, band metadata, nodata);
+    /// it never has overviews.
+    #[inline]
+    pub fn index(&self) -> &CogIndex {
+        &self.index
+    }
+
+    /// Consume, keeping the index.
+    #[inline]
+    pub fn into_index(self) -> CogIndex {
+        self.index
+    }
+
+    /// Raw `GDAL_METADATA` XML of this IFD (GTG grids keep grid-specific items there).
+    #[inline]
+    pub fn gdal_metadata(&self) -> Option<&str> {
+        self.gdal_metadata.as_deref()
+    }
+
     /// Position in the returned list of the grid whose `SubIFDs` contain this one.
-    pub parent: Option<usize>,
+    #[inline]
+    pub fn parent(&self) -> Option<usize> {
+        self.parent
+    }
 }
 
-/// Parse every grid IFD of a TIFF prefix: the top-level chain in file order, each followed
-/// by its `SubIFDs` subtree (depth first). Reduced-resolution (`NewSubfileType & 1`) and mask
-/// (`& 4`) IFDs are skipped.
+/// Parse every grid IFD of a contiguous TIFF prefix: the top-level chain in file order, each
+/// followed by its `SubIFDs` subtree (depth first). Reduced-resolution (`NewSubfileType & 1`)
+/// and mask (`& 4`) IFDs are skipped.
 ///
-/// Uses [`GridLimits::default`]; see [`parse_grid_ifds_with_limits`].
-///
-/// Returns [`TiffError::NeedMoreBytes`] when `bytes` stops short of the metadata, so callers
-/// reading over a network can retry with a longer prefix.
-pub fn parse_grid_ifds(bytes: &[u8]) -> Result<Vec<GridIfd>, TiffError> {
-    parse_grid_ifds_with_limits(bytes, GridLimits::default())
-}
-
-/// [`parse_grid_ifds`] with explicit resource limits.
+/// `limits` covers the *whole* traversal: `max_ifds` bounds visited plus pending IFDs (so a
+/// `SubIFDs` tag claiming millions of children is rejected before any child offset is
+/// materialized), and `max_metadata_bytes` bounds decoded tags and the retained metadata of every
+/// returned grid combined.
 ///
 /// # Errors
 ///
-/// [`TiffError::Corrupt`] when the IFD graph is cyclic, exceeds `limits.max_grid_ifds`
-/// (visited plus pending), or the aggregate metadata exceeds `limits.max_metadata_bytes`;
-/// [`TiffError::NeedMoreBytes`] when `bytes` is too short.
-pub fn parse_grid_ifds_with_limits(
-    bytes: &[u8],
-    limits: GridLimits,
-) -> Result<Vec<GridIfd>, TiffError> {
-    let header = parse_tiff_header(Backing::Contiguous(bytes))?;
+/// [`TiffError::Truncated`] when `bytes` stops short of the metadata (retry with a longer
+/// prefix); [`TiffError::LimitExceeded`] past `limits`; [`TiffError::Corrupt`] for a cyclic IFD
+/// graph or a file without grids.
+pub fn parse_grids(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<Grid>, TiffError> {
+    let header = parse_tiff_header(Backing::Contiguous(bytes)).map_err(Fault::into_error)?;
+    let is_bigtiff = header.is_bigtiff();
+    let variant = header.variant;
     let reader = header.reader;
-    let mut out: Vec<GridIfd> = Vec::new();
+    let mut missing = Vec::new();
+    let mut out: Vec<Grid> = Vec::new();
     let mut visited: Vec<u64> = Vec::new();
     // One budget for the whole traversal: carried from grid to grid.
     let mut parsed_tag_bytes = 0usize;
@@ -97,13 +84,14 @@ pub fn parse_grid_ifds_with_limits(
             continue;
         }
         if visited.contains(&offset) {
-            return Err(TiffError::Corrupt("cyclic IFD chain"));
+            return Err(TiffError::corrupt("cyclic IFD chain"));
         }
-        if visited.len() >= limits.max_grid_ifds {
-            return Err(TiffError::Corrupt("too many grid IFDs"));
+        if visited.len() >= limits.max_ifds {
+            return Err(TiffError::limit("max_ifds"));
         }
         visited.push(offset);
-        let (entries, next) = parse_ifd_entries(&reader, offset, header.is_bigtiff)?;
+        let (entries, next) = parse_ifd_entries(&reader, offset, is_bigtiff)
+            .map_err(|f| f.at(None, offset).into_error())?;
         // Chained siblings come after this grid's subtree.
         if chain && next != 0 {
             stack.push((next, parent, true));
@@ -121,17 +109,18 @@ pub fn parse_grid_ifds_with_limits(
                     .len()
                     .saturating_add(stack.len())
                     .saturating_add(claimed)
-                    > limits.max_grid_ifds
+                    > limits.max_ifds
                 {
-                    return Err(TiffError::Corrupt("too many grid IFDs"));
+                    return Err(TiffError::limit("max_ifds"));
                 }
                 // The decoded offsets count against the byte budget before they are read.
                 state.charge_tag(e.count, core::mem::size_of::<u64>())?;
-                e.read_typed_vec::<u64>(&reader)?
+                e.read_typed_vec::<u64>(&reader)
+                    .map_err(|f| f.at(Some(TAG_SUB_IFDS), offset).into_error())?
             }
             None => Vec::new(),
         };
-        let raw = decode_ifd_tags(&reader, &entries, &mut state, true, None)?;
+        let raw = decode_ifd_tags(&reader, &entries, &mut state, true, offset, &mut missing)?;
         if raw.subfile_type & 5 != 0 {
             parsed_tag_bytes = state.parsed_tag_bytes;
             total_meta_bytes = state.total_meta_bytes;
@@ -140,14 +129,15 @@ pub fn parse_grid_ifds_with_limits(
         let gdal_metadata = raw.gdal_metadata_xml.clone();
         // The returned copy is retained alongside the index: charge it too.
         state.charge_meta_bytes(gdal_metadata.as_ref().map_or(0, String::len))?;
-        finalize_single_ifd(reader.bo, offset, raw, &mut state)?;
+        finalize_single_ifd(reader.bo, offset, raw, &mut state)
+            .map_err(|e| e.in_ifd(None, offset))?;
         // `finalize_cog_index` allocates per-band vectors: charge them before they exist.
         state.charge_index_finalization()?;
         parsed_tag_bytes = state.parsed_tag_bytes;
         total_meta_bytes = state.total_meta_bytes;
-        let index = finalize_cog_index(reader.bo, header.is_bigtiff, state)?;
+        let index = finalize_cog_index(reader.bo, variant, state)?;
         let me = out.len();
-        out.push(GridIfd {
+        out.push(Grid {
             index,
             gdal_metadata,
             parent,
@@ -157,7 +147,7 @@ pub fn parse_grid_ifds_with_limits(
         }
     }
     if out.is_empty() {
-        return Err(TiffError::Corrupt("no grid IFDs found"));
+        return Err(TiffError::corrupt("no grid IFDs found"));
     }
     Ok(out)
 }

@@ -1,8 +1,21 @@
-use super::{GridLimits, parse_grid_ifds, parse_grid_ifds_with_limits};
+use super::{Grid, parse_grids};
+use crate::buffer::ParseLimits;
+use crate::error::TiffError;
 use crate::fixture_gtg::{GtgGridSpec, build_gtg};
 #[allow(unused_imports)]
 use crate::prelude::*;
-use crate::types::TiffError;
+
+fn parse_grid_ifds(bytes: &[u8]) -> Result<Vec<Grid>, TiffError> {
+    parse_grids(bytes, &ParseLimits::default())
+}
+
+fn parse_grid_ifds_with_limits(bytes: &[u8], limits: ParseLimits) -> Result<Vec<Grid>, TiffError> {
+    parse_grids(bytes, &limits)
+}
+
+fn is_limit(err: &TiffError, name: &str) -> bool {
+    matches!(err, TiffError::LimitExceeded { limit } if *limit == name)
+}
 
 fn grid(w: u32, h: u32, west: f64, north: f64, res: f64) -> GtgGridSpec {
     GtgGridSpec::from_fn(
@@ -29,10 +42,10 @@ fn keeps_every_grid_with_its_own_georeference_and_metadata() {
         .iter()
         .map(|g| {
             (
-                g.index.ifds.len(),
-                g.index.ifds[0].width,
-                g.index.ifds[0].pixel_to_crs.a,
-                g.parent,
+                g.index().levels().len(),
+                g.index().full_res().size().0,
+                g.index().full_res().transform().unwrap().affine().a,
+                g.parent(),
             )
         })
         .collect();
@@ -47,17 +60,25 @@ fn keeps_every_grid_with_its_own_georeference_and_metadata() {
             (1, 16, 1.0, None)
         ]
     );
-    assert_eq!(grids[1].index.ifds[0].pixel_to_crs.c, 12.0);
-    assert_eq!(grids[3].index.ifds[0].pixel_to_crs.f, 10.0);
+    let affine = |g: &Grid| g.index().full_res().transform().unwrap().affine();
+    assert_eq!(affine(&grids[1]).c, 12.0);
+    assert_eq!(affine(&grids[3]).f, 10.0);
     assert!(
         grids[0]
-            .gdal_metadata
-            .as_deref()
+            .gdal_metadata()
             .unwrap()
             .contains("VERTICAL_OFFSET")
     );
-    assert_eq!(grids[2].index.band_descriptions, ["geoid_undulation"]);
-    assert_eq!(grids[2].index.geo_keys.geographic_type, Some(4326));
+    let descriptions: Vec<_> = grids[2].index().bands().map(|b| b.description()).collect();
+    assert_eq!(descriptions, ["geoid_undulation"]);
+    assert_eq!(grids[2].index().geo_keys().geographic_type, Some(4326));
+    // Each grid IFD offset is distinct and points at its own IFD.
+    let mut offsets: Vec<u64> = grids
+        .iter()
+        .map(|g| g.index().full_res().offset())
+        .collect();
+    offsets.dedup();
+    assert_eq!(offsets.len(), 4);
 }
 
 #[test]
@@ -65,7 +86,7 @@ fn short_prefix_asks_for_more_bytes() {
     let bytes = build_gtg(&[grid(16, 16, 0.0, 0.0, 1.0)]);
     assert!(matches!(
         parse_grid_ifds(&bytes[..40]),
-        Err(TiffError::NeedMoreBytes { .. })
+        Err(TiffError::Truncated { .. })
     ));
 }
 
@@ -120,11 +141,7 @@ fn shared_payload_fixture_parses_under_default_limits() {
     let bytes = shared_payload_tiff(3, 64, None);
     let grids = parse_grid_ifds(&bytes).unwrap();
     assert_eq!(grids.len(), 3);
-    assert!(
-        grids
-            .iter()
-            .all(|g| g.gdal_metadata.as_ref().unwrap().len() == 63)
-    );
+    assert!(grids.iter().all(|g| g.gdal_metadata().unwrap().len() == 63));
 }
 
 #[test]
@@ -132,13 +149,10 @@ fn metadata_budget_spans_all_grids_with_small_limit() {
     // 20 IFDs x one shared 4 KiB payload: each grid alone fits a 16 KiB budget, the
     // aggregate does not.
     let bytes = shared_payload_tiff(20, 4096, None);
-    let limits = GridLimits::new(4096, 16 * 1024);
+    let limits = ParseLimits::new(4096, 16 * 1024);
     assert!(parse_grid_ifds_with_limits(&shared_payload_tiff(2, 4096, None), limits).is_ok());
     let err = parse_grid_ifds_with_limits(&bytes, limits).unwrap_err();
-    assert!(
-        matches!(err, TiffError::Corrupt(msg) if msg.contains("metadata budget")),
-        "got {err:?}"
-    );
+    assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
 }
 
 #[test]
@@ -148,10 +162,7 @@ fn metadata_budget_spans_all_grids_with_default_limit() {
     let bytes = shared_payload_tiff(80, 1 << 20, None);
     assert!(bytes.len() < (1 << 20) + 16 * 1024);
     let err = parse_grid_ifds(&bytes).unwrap_err();
-    assert!(
-        matches!(err, TiffError::Corrupt(msg) if msg.contains("64 MiB limit")),
-        "got {err:?}"
-    );
+    assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
 }
 
 #[test]
@@ -161,10 +172,7 @@ fn huge_sub_ifd_fan_out_is_rejected_before_materializing() {
     // NeedMoreBytes) happens.
     let bytes = shared_payload_tiff(1, 16, Some((4_000_000, 0x7fff_0000)));
     let err = parse_grid_ifds(&bytes).unwrap_err();
-    assert!(
-        matches!(err, TiffError::Corrupt("too many grid IFDs")),
-        "got {err:?}"
-    );
+    assert!(is_limit(&err, "max_ifds"), "got {err:?}");
 }
 
 #[test]
@@ -172,11 +180,8 @@ fn sub_ifd_fan_out_counts_visited_and_pending_against_small_limit() {
     // 3 chained IFDs; the first claims 3 SubIFDs (zero offsets). visited(1) + pending
     // chain(1) + claimed(3) = 5 > 4.
     let bytes = shared_payload_tiff(3, 16, Some((3, 8)));
-    let err = parse_grid_ifds_with_limits(&bytes, GridLimits::new(4, 1 << 20)).unwrap_err();
-    assert!(
-        matches!(err, TiffError::Corrupt("too many grid IFDs")),
-        "got {err:?}"
-    );
+    let err = parse_grid_ifds_with_limits(&bytes, ParseLimits::new(4, 1 << 20)).unwrap_err();
+    assert!(is_limit(&err, "max_ifds"), "got {err:?}");
 }
 
 #[test]
@@ -184,11 +189,8 @@ fn sub_ifd_offsets_are_charged_before_decoding() {
     // 100 claimed SubIFD offsets (800 decoded bytes) against a 64-byte budget, with the
     // offsets past EOF: the budget must trip before any read is attempted.
     let bytes = shared_payload_tiff(1, 16, Some((100, 0x7fff_0000)));
-    let err = parse_grid_ifds_with_limits(&bytes, GridLimits::new(4096, 64)).unwrap_err();
-    assert!(
-        matches!(err, TiffError::Corrupt(msg) if msg.contains("metadata budget")),
-        "got {err:?}"
-    );
+    let err = parse_grid_ifds_with_limits(&bytes, ParseLimits::new(4096, 64)).unwrap_err();
+    assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
 }
 
 /// Classic little-endian single-IFD TIFF with `bands` chunky 8-bit samples per pixel.
@@ -227,12 +229,9 @@ fn many_band_tiff(bands: u16) -> Vec<u8> {
 #[test]
 fn per_band_vectors_are_charged_to_the_budget() {
     let bytes = many_band_tiff(1000);
-    // Generous budget parses; a budget below the ~72 KB of per-band storage must not.
-    let ok = parse_grid_ifds_with_limits(&bytes, GridLimits::new(4, 1 << 20)).unwrap();
-    assert_eq!(ok[0].index.scales.len(), 1000);
-    let err = parse_grid_ifds_with_limits(&bytes, GridLimits::new(4, 40_000)).unwrap_err();
-    assert!(
-        matches!(err, TiffError::Corrupt(msg) if msg.contains("metadata budget")),
-        "got {err:?}"
-    );
+    // Generous budget parses; a budget below the ~64 KB of per-band storage must not.
+    let ok = parse_grid_ifds_with_limits(&bytes, ParseLimits::new(4, 1 << 20)).unwrap();
+    assert_eq!(ok[0].index().bands().len(), 1000);
+    let err = parse_grid_ifds_with_limits(&bytes, ParseLimits::new(4, 40_000)).unwrap_err();
+    assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
 }

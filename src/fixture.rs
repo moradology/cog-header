@@ -3,13 +3,15 @@
 #[allow(unused_imports)]
 use crate::prelude::*;
 
-use crate::geo::Affine2D;
+use crate::geo::{Affine2D, GeoKeys, PixelTransform};
+use crate::index::{BandInfo, CogIndex, GeorefSource, RpcState};
 use crate::types::{
-    BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, Georef, IfdMeta, PlanarConfig,
-    Predictor, SampleType,
+    BlockLayout, ByteOrder, Chunking, Compression, Ifd, Photometric, PlanarConfig, Predictor,
+    SampleType, TiffVariant, TileEntry,
 };
 
-pub(crate) struct IfdMetaBuilder {
+/// Fluent builder for hand-made [`Ifd`] stubs (bypasses the parser's validation on purpose).
+pub(crate) struct IfdBuilder {
     width: u32,
     height: u32,
     tile_width: u32,
@@ -18,18 +20,13 @@ pub(crate) struct IfdMetaBuilder {
     samples_per_pixel: u16,
     planar_config: PlanarConfig,
     compression: Compression,
-    predictor: Predictor,
     photometric: Option<u16>,
-    extra_samples: Vec<u16>,
-    is_stripped: bool,
-    pixel_to_crs: Affine2D,
-    tile_offsets: Option<Vec<u64>>,
-    tile_byte_counts: Option<Vec<u32>>,
-    default_tile_byte_count: u32,
+    pixel_to_crs: Option<Affine2D>,
+    tiles: Option<Vec<(u64, u32)>>,
 }
 
-impl IfdMetaBuilder {
-    /// Start a single-tile `Uint8` Chunky uncompressed IFD stub with identity transform.
+impl IfdBuilder {
+    /// Start a single-tile `Uint8` chunky uncompressed IFD with an identity transform.
     #[must_use]
     pub(crate) fn new(width: u32, height: u32) -> Self {
         Self {
@@ -41,21 +38,16 @@ impl IfdMetaBuilder {
             samples_per_pixel: 1,
             planar_config: PlanarConfig::Chunky,
             compression: Compression::None,
-            predictor: Predictor::None,
             photometric: None,
-            extra_samples: Vec::new(),
-            is_stripped: false,
-            pixel_to_crs: Affine2D {
+            pixel_to_crs: Some(Affine2D {
                 a: 1.0,
                 b: 0.0,
                 c: 0.0,
                 d: 0.0,
                 e: 1.0,
                 f: 0.0,
-            },
-            tile_offsets: None,
-            tile_byte_counts: None,
-            default_tile_byte_count: 128,
+            }),
+            tiles: None,
         }
     }
 
@@ -86,60 +78,24 @@ impl IfdMetaBuilder {
         self
     }
     #[must_use]
-    pub(crate) fn predictor(mut self, p: Predictor) -> Self {
-        self.predictor = p;
-        self
-    }
-    #[must_use]
     pub(crate) fn photometric(mut self, p: u16) -> Self {
         self.photometric = Some(p);
         self
     }
     #[must_use]
-    pub(crate) fn extra_samples(mut self, es: Vec<u16>) -> Self {
-        self.extra_samples = es;
-        self
-    }
-    #[must_use]
-    pub(crate) fn stripped(mut self, is_stripped: bool) -> Self {
-        self.is_stripped = is_stripped;
-        self
-    }
-    #[must_use]
-    pub(crate) fn pixel_to_crs(mut self, affine: Affine2D) -> Self {
+    pub(crate) fn pixel_to_crs(mut self, affine: Option<Affine2D>) -> Self {
         self.pixel_to_crs = affine;
         self
     }
+    /// Explicit `(offset, len)` block table.
     #[must_use]
     pub(crate) fn offsets_and_counts(mut self, offsets: Vec<u64>, counts: Vec<u32>) -> Self {
-        self.tile_offsets = Some(offsets);
-        self.tile_byte_counts = Some(counts);
-        self
-    }
-    #[must_use]
-    pub(crate) fn default_tile_byte_count(mut self, len: u32) -> Self {
-        self.default_tile_byte_count = len;
-        self
-    }
-
-    /// Set `pixel_to_crs` from `[min_x, min_y, max_x, max_y]` (north-up, `e < 0`).
-    #[must_use]
-    pub(crate) fn bbox(mut self, bbox: [f64; 4]) -> Self {
-        let rx = (bbox[2] - bbox[0]) / f64::from(self.width.max(1));
-        let ry = (bbox[3] - bbox[1]) / f64::from(self.height.max(1));
-        self.pixel_to_crs = Affine2D {
-            a: rx,
-            b: 0.0,
-            c: bbox[0],
-            d: 0.0,
-            e: -ry,
-            f: bbox[3],
-        };
+        self.tiles = Some(offsets.into_iter().zip(counts).collect());
         self
     }
 
     #[must_use]
-    pub(crate) fn build(self) -> IfdMeta {
+    pub(crate) fn build(self) -> Ifd {
         let tw = self.tile_width.max(1);
         let th = self.tile_height.max(1);
         let tiles_across = self.width.div_ceil(tw);
@@ -152,175 +108,95 @@ impl IfdMetaBuilder {
         let photometric =
             self.photometric
                 .unwrap_or(if self.samples_per_pixel >= 3 { 2 } else { 1 });
-        let crs_to_pixel = self.pixel_to_crs.invert().unwrap_or(self.pixel_to_crs);
-        let tile_offsets = self
-            .tile_offsets
-            .unwrap_or_else(|| vec![0u64; n_tiles])
-            .into_boxed_slice();
-        let tile_byte_counts = self
-            .tile_byte_counts
-            .unwrap_or_else(|| vec![self.default_tile_byte_count; n_tiles])
-            .into_boxed_slice();
-        let layout = BlockLayout {
-            tile_width: self.tile_width,
-            tile_height: self.tile_height,
-            sample_type: self.sample_type,
-            samples_per_pixel: self.samples_per_pixel,
-            planar_config: self.planar_config,
-            compression: self.compression,
-            predictor: self.predictor,
-            byte_order: ByteOrder::Little,
-            photometric,
-            extra_samples: self.extra_samples.clone(),
-            jpeg_tables: None,
-            is_stripped: self.is_stripped,
-            ycbcr: None,
-        };
-        IfdMeta {
+        let tiles = self
+            .tiles
+            .unwrap_or_else(|| vec![(0, 128); n_tiles])
+            .into_iter()
+            .map(|(offset, len)| TileEntry { offset, len })
+            .collect();
+        Ifd {
+            offset: 8,
             width: self.width,
             height: self.height,
-            tile_width: self.tile_width,
-            tile_height: self.tile_height,
             tiles_across,
             tiles_down,
-            sample_type: self.sample_type,
-            samples_per_pixel: self.samples_per_pixel,
-            planar_config: self.planar_config,
-            compression: self.compression,
-            predictor: self.predictor,
-            photometric,
-            extra_samples: self.extra_samples,
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: self.is_stripped,
-            layout,
-            pixel_to_crs: self.pixel_to_crs,
-            crs_to_pixel,
-            gcp_poly: None,
-            tile_offsets,
-            tile_byte_counts,
+            layout: BlockLayout {
+                block_width: self.tile_width,
+                block_height: self.tile_height,
+                chunking: Chunking::Tiles,
+                sample_type: self.sample_type,
+                samples_per_pixel: self.samples_per_pixel,
+                planar_config: self.planar_config,
+                compression: self.compression,
+                predictor: Predictor::None,
+                byte_order: ByteOrder::Little,
+                photometric: Photometric::from_code(photometric),
+                extra_samples: Box::default(),
+                jpeg_tables: None,
+                ycbcr: None,
+            },
+            tiles,
+            transform: self.pixel_to_crs.and_then(PixelTransform::from_affine),
+            mask: None,
         }
     }
 }
 
-/// Fluent builder for synthetic in-memory [`CogIndex`] test stubs.
+/// Fluent builder for hand-made [`CogIndex`] stubs.
 #[derive(Debug, Clone)]
 pub(crate) struct CogIndexBuilder {
-    ifds: Vec<IfdMeta>,
+    full_res: Ifd,
+    overviews: Vec<Ifd>,
     geo_keys: GeoKeys,
-    georef: Georef,
-    nodata: Option<f64>,
-    scales: Option<Vec<f32>>,
-    offsets: Option<Vec<f32>>,
+    georef: GeorefSource,
 }
 
 impl CogIndexBuilder {
-    /// Start a [`CogIndex`] stub containing a single IFD (defaulting to EPSG:3857).
+    /// Start from a full-resolution IFD (GeoKeys default to EPSG:3857).
     #[must_use]
-    pub(crate) fn from_ifd(ifd: IfdMeta) -> Self {
-        Self::from_ifds(vec![ifd])
-    }
-
-    /// Start a [`CogIndex`] stub from a list of IFDs (may be empty for GeoKeys-only tests).
-    #[must_use]
-    pub(crate) fn from_ifds(ifds: Vec<IfdMeta>) -> Self {
+    pub(crate) fn new(full_res: Ifd) -> Self {
         Self {
-            ifds,
+            full_res,
+            overviews: Vec::new(),
             geo_keys: GeoKeys {
                 model_type: Some(1),
                 projected_cs_type: Some(3857),
                 ..GeoKeys::default()
             },
-            georef: Georef::Affine,
-            nodata: None,
-            scales: None,
-            offsets: None,
+            georef: GeorefSource::Affine,
         }
     }
 
-    /// Populate `geo_keys` for either geographic (`4326`) or projected EPSG codes.
     #[must_use]
-    pub(crate) fn epsg(mut self, epsg: u16) -> Self {
-        self.geo_keys = if epsg == 4326 {
-            GeoKeys {
-                model_type: Some(2),
-                geographic_type: Some(4326),
-                ..GeoKeys::default()
-            }
-        } else {
-            GeoKeys {
-                model_type: Some(1),
-                projected_cs_type: Some(epsg),
-                ..GeoKeys::default()
-            }
-        };
+    pub(crate) fn overview(mut self, ifd: Ifd) -> Self {
+        self.overviews.push(ifd);
         self
     }
-
     #[must_use]
     pub(crate) fn geo_keys(mut self, geo_keys: GeoKeys) -> Self {
         self.geo_keys = geo_keys;
         self
     }
     #[must_use]
-    pub(crate) fn nodata(mut self, nodata: f64) -> Self {
-        self.nodata = Some(nodata);
-        self
-    }
-    #[must_use]
-    pub(crate) fn scales_offsets(mut self, scales: Vec<f32>, offsets: Vec<f32>) -> Self {
-        self.scales = Some(scales);
-        self.offsets = Some(offsets);
-        self
-    }
-    #[must_use]
-    pub(crate) fn georeferenced(mut self, is_georeferenced: bool) -> Self {
-        self.georef = if is_georeferenced {
-            Georef::Affine
-        } else {
-            Georef::None {
-                rpc_unusable: false,
-            }
-        };
+    pub(crate) fn georef(mut self, georef: GeorefSource) -> Self {
+        self.georef = georef;
         self
     }
 
     #[must_use]
     pub(crate) fn build(self) -> CogIndex {
-        let n_bands = self
-            .ifds
-            .first()
-            .map_or(1, |i| usize::from(i.samples_per_pixel.max(1)));
-        let scales = self.scales.unwrap_or_else(|| vec![1.0; n_bands]);
-        let offsets = self.offsets.unwrap_or_else(|| vec![0.0; n_bands]);
-        let scales_f64 = scales.iter().map(|&v| f64::from(v)).collect();
-        let offsets_f64 = offsets.iter().map(|&v| f64::from(v)).collect();
-        let ifd_offsets = if self.ifds.is_empty() {
-            vec![8]
-        } else {
-            (0..self.ifds.len()).map(|i| 8 + (i as u64) * 256).collect()
-        };
+        let n_bands = usize::from(self.full_res.layout.samples_per_pixel);
         CogIndex {
             byte_order: ByteOrder::Little,
-            is_bigtiff: false,
+            variant: TiffVariant::Classic,
+            full_res: self.full_res,
+            overviews: self.overviews.into_boxed_slice(),
             georef: self.georef,
-            rpc: None,
-            main_ifd_offset: 8,
-            ifd_offsets,
-            nodata: self.nodata.map(|v| v as f32),
-            nodata_f64: self.nodata,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            scales,
-            offsets,
-            scales_f64,
-            offsets_f64,
-            band_metadata: vec![Vec::new(); n_bands],
-            band_descriptions: vec![String::new(); n_bands],
-            color_map: None,
+            rpc: RpcState::Absent,
             geo_keys: self.geo_keys,
-            ifds: self.ifds.into(),
+            nodata: None,
+            bands: vec![BandInfo::default(); n_bands].into_boxed_slice(),
+            color_map: None,
         }
     }
 }

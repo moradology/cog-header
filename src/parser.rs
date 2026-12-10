@@ -1,19 +1,23 @@
+//! TIFF / BigTIFF header and IFD parsing over contiguous or sparse bytes, plus GTG multi-grid
+//! traversal ([`gtg`]).
+
+use crate::buffer::{HeaderBuffer, ParseLimits};
+use crate::error::{Fault, TiffError, Unsupported};
 use crate::gdal_meta::{extract_gdal_rpc_items, parse_gdal_metadata};
-use crate::geo::Affine2D;
+use crate::geo::{Affine2D, GeoKeys, PixelTransform, Rpc};
+use crate::index::{BandInfo, CogIndex, GeorefSource, Nodata, RpcState};
 #[allow(unused_imports)]
 use crate::prelude::*;
 use crate::tags::*;
 use crate::types::{
-    BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, Georef, IfdMeta, MaskBlockLayout,
-    MaskIfdMeta, PlanarConfig, Predictor, SampleType, TiffError, YCbCrParams, photometric_name,
-    sample_type_label,
+    BlockLayout, ByteOrder, ByteRange, Chunking, Compression, Ifd, MaskBlockLayout, MaskIfd,
+    Photometric, PlanarConfig, Predictor, SampleType, TiffVariant, TileEntry, YCbCrParams,
 };
-use alloc::borrow::Cow;
 
-// Defensive parser caps against hostile BigTIFF/TIFF overflows and OOMs
+// Fixed per-tag caps against hostile BigTIFF/TIFF overflows and OOMs (the cumulative budgets
+// live in `ParseLimits`).
 const MAX_IFD_ENTRIES: u64 = 65_536;
 const MAX_TAG_ARRAY_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_COG_METADATA_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JPEG_TABLES_BYTES: usize = 64 * 1024;
 const MAX_SAMPLES_PER_PIXEL: u16 = 1024;
 
@@ -71,39 +75,33 @@ fn is_recognized_tag(tag: u16) -> bool {
     )
 }
 
+/// Where the parser reads bytes from.
 #[derive(Clone, Copy)]
 enum Backing<'a> {
+    /// A file prefix: reads past its end are [`TiffError::Truncated`].
     Contiguous(&'a [u8]),
-    Sparse(&'a [(u64, Cow<'a, [u8]>)]),
+    /// [`HeaderBuffer`] chunks (sorted, coalesced): reads outside them are [`Fault::Missing`].
+    Sparse(&'a [(u64, Vec<u8>)]),
 }
 
 impl<'a> Backing<'a> {
     #[inline(always)]
-    fn need(&self, offset: u64, len: u64) -> Result<&'a [u8], TiffError> {
-        let end = offset
-            .checked_add(len)
-            .ok_or(TiffError::Corrupt("offset overflow"))?;
+    fn need(&self, offset: u64, len: u64) -> Result<&'a [u8], Fault> {
+        let range =
+            ByteRange::from_offset_len(offset, len).ok_or(TiffError::corrupt("offset overflow"))?;
         match *self {
-            Self::Contiguous(buf) => {
-                if end > buf.len() as u64 {
-                    return Err(TiffError::NeedMoreBytes {
-                        required: end,
+            Self::Contiguous(buf) => usize::try_from(offset)
+                .ok()
+                .zip(usize::try_from(range.end()).ok())
+                .and_then(|(s, e)| buf.get(s..e))
+                .ok_or_else(|| {
+                    Fault::Error(TiffError::Truncated {
+                        required: range.end(),
                         available: buf.len() as u64,
-                    });
-                }
-                Ok(&buf[offset as usize..end as usize])
-            }
+                    })
+                }),
             Self::Sparse(chunks) => {
-                for (base, data) in chunks {
-                    let data: &'a [u8] = data;
-                    let chunk_end = base.saturating_add(data.len() as u64);
-                    if offset >= *base && end <= chunk_end {
-                        let s = (offset - *base) as usize;
-                        let e = (end - *base) as usize;
-                        return Ok(&data[s..e]);
-                    }
-                }
-                Err(TiffError::NeedRange { offset, end })
+                HeaderBuffer::lookup(chunks, offset, range.end()).ok_or(Fault::Missing(range))
             }
         }
     }
@@ -116,12 +114,12 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     #[inline(always)]
-    fn need(&self, offset: u64, len: u64) -> Result<&'a [u8], TiffError> {
+    fn need(&self, offset: u64, len: u64) -> Result<&'a [u8], Fault> {
         self.backing.need(offset, len)
     }
 
     #[inline(always)]
-    fn u16_at(&self, offset: u64) -> Result<u16, TiffError> {
+    fn u16_at(&self, offset: u64) -> Result<u16, Fault> {
         let b = self.need(offset, 2)?;
         let arr = [b[0], b[1]];
         Ok(match self.bo {
@@ -131,7 +129,7 @@ impl<'a> Reader<'a> {
     }
 
     #[inline(always)]
-    fn u32_at(&self, offset: u64) -> Result<u32, TiffError> {
+    fn u32_at(&self, offset: u64) -> Result<u32, Fault> {
         let b = self.need(offset, 4)?;
         let arr = [b[0], b[1], b[2], b[3]];
         Ok(match self.bo {
@@ -141,7 +139,7 @@ impl<'a> Reader<'a> {
     }
 
     #[inline(always)]
-    fn u64_at(&self, offset: u64) -> Result<u64, TiffError> {
+    fn u64_at(&self, offset: u64) -> Result<u64, Fault> {
         let b = self.need(offset, 8)?;
         let arr = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
         Ok(match self.bo {
@@ -181,7 +179,7 @@ impl TiffScalar for u16 {
     fn wire_size(ty: u16) -> Result<u64, TiffError> {
         match ty {
             TYPE_SHORT => Ok(2),
-            _ => Err(TiffError::Corrupt("expected SHORT array")),
+            _ => Err(TiffError::corrupt("expected SHORT array")),
         }
     }
 
@@ -202,7 +200,7 @@ impl TiffScalar for u32 {
             TYPE_SHORT => Ok(2),
             TYPE_LONG | TYPE_IFD => Ok(4),
             TYPE_LONG8 | TYPE_IFD8 => Ok(8),
-            _ => Err(TiffError::Corrupt("unexpected byte count array type")),
+            _ => Err(TiffError::corrupt("unexpected byte count array type")),
         }
     }
 
@@ -231,7 +229,7 @@ impl TiffScalar for u32 {
                     };
                     out.push(
                         u32::try_from(v)
-                            .map_err(|_| TiffError::Corrupt("tile byte count exceeds u32"))?,
+                            .map_err(|_| TiffError::corrupt("tile byte count exceeds u32"))?,
                     );
                 }
             }
@@ -247,7 +245,7 @@ impl TiffScalar for u64 {
             TYPE_SHORT => Ok(2),
             TYPE_LONG | TYPE_IFD => Ok(4),
             TYPE_LONG8 | TYPE_IFD8 => Ok(8),
-            _ => Err(TiffError::Corrupt("unexpected integer array type")),
+            _ => Err(TiffError::corrupt("unexpected integer array type")),
         }
     }
 
@@ -285,7 +283,7 @@ impl TiffScalar for f64 {
     fn wire_size(ty: u16) -> Result<u64, TiffError> {
         match ty {
             TYPE_DOUBLE => Ok(8),
-            _ => Err(TiffError::Corrupt("expected DOUBLE array")),
+            _ => Err(TiffError::corrupt("expected DOUBLE array")),
         }
     }
 
@@ -309,32 +307,32 @@ struct TagEntry {
 }
 
 impl TagEntry {
-    fn read_u64_scalar(&self, r: &Reader<'_>) -> Result<u64, TiffError> {
+    fn read_u64_scalar(&self, r: &Reader<'_>) -> Result<u64, Fault> {
         if self.count == 0 {
-            return Err(TiffError::Corrupt("empty scalar integer tag"));
+            return Err(TiffError::corrupt("empty scalar integer tag").into());
         }
         match self.ty {
             TYPE_SHORT => Ok(r.u16_at(self.value_offset)? as u64),
             TYPE_LONG | TYPE_IFD => Ok(r.u32_at(self.value_offset)? as u64),
             TYPE_LONG8 | TYPE_IFD8 => r.u64_at(self.value_offset),
-            _ => Err(TiffError::Corrupt("unexpected scalar integer tag type")),
+            _ => Err(TiffError::corrupt("unexpected scalar integer tag type").into()),
         }
     }
 
-    fn read_typed_vec<T: TiffScalar>(&self, r: &Reader<'_>) -> Result<Vec<T>, TiffError> {
+    fn read_typed_vec<T: TiffScalar>(&self, r: &Reader<'_>) -> Result<Vec<T>, Fault> {
         let wire_sz = T::wire_size(self.ty)?;
         let wire_bytes = self
             .count
             .checked_mul(wire_sz)
             .filter(|&b| b <= MAX_TAG_ARRAY_BYTES)
-            .ok_or(TiffError::Corrupt("TIFF array size overflow"))?;
+            .ok_or(TiffError::limit("max_tag_array_bytes"))?;
         let out_elem_sz = core::mem::size_of::<T>() as u64;
         if self
             .count
             .checked_mul(out_elem_sz)
             .is_none_or(|b| b > MAX_TAG_ARRAY_BYTES)
         {
-            return Err(TiffError::Corrupt("TIFF array output size overflow"));
+            return Err(TiffError::limit("max_tag_array_bytes").into());
         }
         let bytes = r.need(self.value_offset, wire_bytes)?;
         let mut out = Vec::with_capacity(self.count as usize);
@@ -342,40 +340,36 @@ impl TagEntry {
         Ok(out)
     }
 
-    fn read_ascii(&self, r: &Reader<'_>) -> Result<String, TiffError> {
+    fn read_ascii(&self, r: &Reader<'_>) -> Result<String, Fault> {
         if !matches!(self.ty, TYPE_ASCII | TYPE_BYTE | TYPE_UNDEFINED) {
-            return Err(TiffError::Corrupt(
-                "unexpected TIFF field type for ASCII tag",
-            ));
+            return Err(TiffError::corrupt("unexpected TIFF field type for ASCII tag").into());
         }
         if self.count > MAX_TAG_ARRAY_BYTES {
-            return Err(TiffError::Corrupt("ASCII tag exceeds max size"));
+            return Err(TiffError::limit("max_tag_array_bytes").into());
         }
         let bytes = r.need(self.value_offset, self.count)?;
         let trimmed = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
         Ok(String::from_utf8_lossy(trimmed).trim().to_string())
     }
 
-    fn read_bytes(&self, r: &Reader<'_>) -> Result<Box<[u8]>, TiffError> {
+    fn read_bytes(&self, r: &Reader<'_>) -> Result<Box<[u8]>, Fault> {
         if self.count > MAX_TAG_ARRAY_BYTES {
-            return Err(TiffError::Corrupt("byte tag exceeds max size"));
+            return Err(TiffError::limit("max_tag_array_bytes").into());
         }
         let bytes = r.need(self.value_offset, self.count)?;
         Ok(bytes.to_vec().into_boxed_slice())
     }
 
-    fn read_rationals(&self, r: &Reader<'_>) -> Result<Vec<(u32, u32)>, TiffError> {
+    fn read_rationals(&self, r: &Reader<'_>) -> Result<Vec<(u32, u32)>, Fault> {
         if self.ty != TYPE_RATIONAL {
-            return Err(TiffError::Corrupt(
-                "unexpected TIFF field type for RATIONAL tag",
-            ));
+            return Err(TiffError::corrupt("unexpected TIFF field type for RATIONAL tag").into());
         }
         let total = self
             .count
             .checked_mul(8)
-            .ok_or(TiffError::Corrupt("RATIONAL tag byte count overflow"))?;
+            .ok_or(TiffError::limit("max_tag_array_bytes"))?;
         if total > MAX_TAG_ARRAY_BYTES {
-            return Err(TiffError::Corrupt("RATIONAL tag exceeds max size"));
+            return Err(TiffError::limit("max_tag_array_bytes").into());
         }
         let bytes = r.need(self.value_offset, total)?;
         let mut out = Vec::with_capacity(self.count as usize);
@@ -480,7 +474,7 @@ fn parse_ifd_entries(
     r: &Reader<'_>,
     ifd_offset: u64,
     is_bigtiff: bool,
-) -> Result<(Vec<TagEntry>, u64), TiffError> {
+) -> Result<(Vec<TagEntry>, u64), Fault> {
     let (num_entries, entries_start, entry_size, inline_limit) = if is_bigtiff {
         let n = r.u64_at(ifd_offset)?;
         (n, ifd_offset + 8, 20u64, 8u64)
@@ -490,19 +484,19 @@ fn parse_ifd_entries(
     };
 
     if num_entries > MAX_IFD_ENTRIES {
-        return Err(TiffError::Corrupt("IFD entry count exceeds limit"));
+        return Err(TiffError::limit("max_ifd_entries").into());
     }
     let entries_bytes = num_entries
         .checked_mul(entry_size)
-        .ok_or(TiffError::Corrupt("IFD entries byte size overflow"))?;
+        .ok_or(TiffError::corrupt("IFD entries byte size overflow"))?;
     let next_ifd_pos = entries_start
         .checked_add(entries_bytes)
-        .ok_or(TiffError::Corrupt("IFD offset overflow"))?;
+        .ok_or(TiffError::corrupt("IFD offset overflow"))?;
     let next_ifd_size = if is_bigtiff { 8u64 } else { 4u64 };
     let total_ifd_bytes = next_ifd_pos
         .checked_sub(ifd_offset)
         .and_then(|d| d.checked_add(next_ifd_size))
-        .ok_or(TiffError::Corrupt("IFD size overflow"))?;
+        .ok_or(TiffError::corrupt("IFD size overflow"))?;
     let _ = r.need(ifd_offset, total_ifd_bytes)?;
 
     let mut entries = Vec::with_capacity(num_entries as usize);
@@ -540,167 +534,96 @@ fn parse_ifd_entries(
     Ok((entries, next_ifd))
 }
 
-/// Parse a TIFF/BigTIFF header, all overview IFDs, GeoKeys, and tile offset tables
-/// from a prefix slice (e.g., `mmap` slice or in-memory buffer).
+/// Parse a TIFF/BigTIFF header, every image IFD, GeoKeys, and block tables from a contiguous
+/// file prefix (an `mmap`, a whole file, or a large enough initial Range GET), using
+/// [`ParseLimits::default`].
 ///
-/// If an IFD or tag array lies beyond `bytes.len()`, returns `Err(TiffError::NeedMoreBytes { required, .. })`.
+/// For incremental fetching use [`HeaderBuffer`] instead.
+///
+/// # Errors
+///
+/// [`TiffError::Truncated`] when an IFD or tag array lies beyond `bytes.len()` (retry with a
+/// longer prefix); any other [`TiffError`] for invalid or unsupported input.
 pub fn parse_cog(bytes: &[u8]) -> Result<CogIndex, TiffError> {
     if bytes.len() < 8 {
-        return Err(TiffError::NeedMoreBytes {
+        return Err(TiffError::Truncated {
             required: 16,
             available: bytes.len() as u64,
         });
     }
-    parse_cog_with_backing(Backing::Contiguous(bytes))
-}
-
-/// Parse a TIFF/BigTIFF from a set of sparse `(file_offset, bytes)` chunks (e.g. non-COG remote
-/// GeoTIFFs whose IFDs live near the end of the file).
-///
-/// Returns `Err(TiffError::NeedRange { offset, end })` whenever a needed IFD or out-of-line tag
-/// array is not covered by any chunk in `chunks`, allowing the caller to jump directly to `offset`
-/// with a bounded HTTP Range request instead of reading the intervening pixel data.
-/// Result of a multi-range sans-IO sparse TIFF/BigTIFF parse pass.
-///
-/// Unlike [`parse_cog_sparse`] (which stops at the first missing byte range),
-/// [`parse_cog_sparse_batch`] walks every currently-resident IFD directory and collects ALL
-/// currently-knowable missing out-of-line tag ranges (plus the next nonresident IFD head) in one
-/// pass so remote callers can fetch them in a single parallel/coalesced HTTP wave.
-#[derive(Debug)]
-pub enum SparseParseResult {
-    /// Every needed byte was resident; the index is complete.
-    Complete(Box<CogIndex>),
-    /// Fetch these half-open `(start, end)` byte ranges, add them to the chunks, and call again.
-    NeedsRanges(Vec<(u64, u64)>),
-}
-
-/// Read the raw `GDAL_NODATA` ASCII value of the main IFD of `index` from the contiguous file
-/// `bytes` it was parsed from, exactly as stored (`Ok(None)` when the tag is absent).
-///
-/// Useful when rewriting a TIFF without changing its sample type, where the original nodata text
-/// (for example `"-9999"` or `"nan"`) must be preserved verbatim rather than re-formatted from
-/// [`CogIndex::nodata`].
-pub fn read_nodata_tag(bytes: &[u8], index: &CogIndex) -> Result<Option<String>, TiffError> {
-    read_nodata_tag_at(
-        bytes,
-        index.byte_order,
-        index.main_ifd_offset,
-        index.is_bigtiff,
-    )
-}
-
-/// Like [`read_nodata_tag`], for callers that kept only the file's byte order, main IFD offset,
-/// and BigTIFF flag (the [`CogIndex`] fields of the same names) rather than the whole index.
-pub fn read_nodata_tag_at(
-    bytes: &[u8],
-    byte_order: ByteOrder,
-    main_ifd_offset: u64,
-    is_bigtiff: bool,
-) -> Result<Option<String>, TiffError> {
-    let reader = Reader {
-        backing: Backing::Contiguous(bytes),
-        bo: byte_order,
-    };
-    let (entries, _) = parse_ifd_entries(&reader, main_ifd_offset, is_bigtiff)?;
-    entries
-        .iter()
-        .find(|entry| entry.tag == TAG_GDAL_NODATA)
-        .map(|entry| entry.read_ascii(&reader))
-        .transpose()
-}
-
-/// Multi-range sans-IO sparse TIFF/BigTIFF parser.
-pub fn parse_cog_sparse_batch(chunks: &[(u64, Vec<u8>)]) -> Result<SparseParseResult, TiffError> {
-    let merged = coalesce_chunks(chunks);
-    parse_cog_inner(Backing::Sparse(&merged), true)
-}
-
-/// Sparse sans-IO parser over `(offset, bytes)` chunks.
-///
-/// Returns [`TiffError::NeedRange`] for the first missing range; see [`parse_cog_sparse_batch`]
-/// to collect all currently knowable missing ranges per round.
-pub fn parse_cog_sparse(chunks: &[(u64, Vec<u8>)]) -> Result<CogIndex, TiffError> {
-    let merged = coalesce_chunks(chunks);
-    parse_cog_with_backing(Backing::Sparse(&merged))
-}
-
-/// Sort `chunks` and merge any that overlap or touch, so a read spanning a chunk boundary can be
-/// served from one contiguous slice. Chunks that touch nothing stay borrowed (no copy).
-fn coalesce_chunks(chunks: &[(u64, Vec<u8>)]) -> Vec<(u64, Cow<'_, [u8]>)> {
-    let mut sorted: Vec<&(u64, Vec<u8>)> = chunks.iter().filter(|c| !c.1.is_empty()).collect();
-    sorted.sort_by_key(|c| c.0);
-    let mut out: Vec<(u64, Cow<'_, [u8]>)> = Vec::with_capacity(sorted.len());
-    for (base, data) in sorted.into_iter().map(|c| (c.0, &c.1)) {
-        if let Some((cur_base, cur)) = out.last_mut() {
-            let cur_end = cur_base.saturating_add(cur.len() as u64);
-            if base <= cur_end {
-                let skip = (cur_end - base) as usize;
-                if skip < data.len() {
-                    cur.to_mut().extend_from_slice(&data[skip..]);
-                }
-                continue;
-            }
-        }
-        out.push((base, Cow::Borrowed(data.as_slice())));
+    match parse_inner(Backing::Contiguous(bytes), &ParseLimits::default())? {
+        Ok(index) => Ok(index),
+        // A contiguous backing reports shortfalls as `Truncated` itself; never reached.
+        Err(missing) => Err(TiffError::Truncated {
+            required: missing.iter().map(|r| r.end()).max().unwrap_or(0),
+            available: bytes.len() as u64,
+        }),
     }
-    out
+}
+
+/// [`HeaderBuffer::parse`] backend: `Ok(Err(ranges))` lists what to fetch next (unsorted,
+/// possibly overlapping resident bytes).
+pub(crate) fn parse_sparse(
+    chunks: &[(u64, Vec<u8>)],
+    limits: &ParseLimits,
+) -> Result<Result<CogIndex, Vec<ByteRange>>, TiffError> {
+    parse_inner(Backing::Sparse(chunks), limits)
 }
 
 struct TiffHeader<'a> {
     reader: Reader<'a>,
-    is_bigtiff: bool,
+    variant: TiffVariant,
     first_ifd: u64,
 }
 
-fn parse_tiff_header(backing: Backing<'_>) -> Result<TiffHeader<'_>, TiffError> {
+impl TiffHeader<'_> {
+    fn is_bigtiff(&self) -> bool {
+        self.variant == TiffVariant::Big
+    }
+}
+
+fn parse_tiff_header(backing: Backing<'_>) -> Result<TiffHeader<'_>, Fault> {
     let hdr = backing.need(0, 8)?;
     let bo = match &hdr[0..2] {
         b"II" => ByteOrder::Little,
         b"MM" => ByteOrder::Big,
-        _ => return Err(TiffError::InvalidHeader),
+        _ => return Err(TiffError::InvalidHeader.into()),
     };
     let reader = Reader { backing, bo };
     let magic = reader.u16_at(2)?;
-    let (is_bigtiff, first_ifd) = match magic {
-        42 => (false, reader.u32_at(4)? as u64),
+    let (variant, first_ifd) = match magic {
+        42 => (TiffVariant::Classic, reader.u32_at(4)? as u64),
         43 => {
             let offset_size = reader.u16_at(4)?;
             let zero = reader.u16_at(6)?;
             if offset_size != 8 || zero != 0 {
-                return Err(TiffError::InvalidHeader);
+                return Err(TiffError::InvalidHeader.into());
             }
-            (true, reader.u64_at(8)?)
+            (TiffVariant::Big, reader.u64_at(8)?)
         }
-        _ => return Err(TiffError::InvalidHeader),
+        _ => return Err(TiffError::InvalidHeader.into()),
     };
     Ok(TiffHeader {
         reader,
-        is_bigtiff,
+        variant,
         first_ifd,
     })
 }
 
-enum ParsedNodata {
-    Absent,
-    Integer(i128),
-    NegativeZero,
-    Float(f64),
-    Raw(String),
-}
-
 /// Cross-IFD state accumulated while walking the TIFF IFD chain.
 struct CogParseState {
-    ifds: Vec<IfdMeta>,
-    ifd_offsets: Vec<u64>,
-    mask_ifds: Vec<MaskIfdMeta>,
+    /// Accepted image IFDs; the first is the full-resolution image.
+    ifds: Vec<Ifd>,
+    mask_ifds: Vec<MaskIfd>,
     geo_keys: GeoKeys,
-    nodata: ParsedNodata,
+    nodata: Option<Nodata>,
     gdal_metadata_xml: Option<String>,
     color_map: Option<Vec<[u8; 4]>>,
-    base_grid: Option<(Affine2D, (u32, u32))>,
-    base_gcp_poly: Option<crate::geo::GcpPoly>,
-    georef: Georef,
-    rpc: Option<Box<crate::geo::RpcCoeffs>>,
+    /// Transform and size of the full-resolution image, scaled for each overview.
+    base_transform: Option<PixelTransform>,
+    base_size: (u32, u32),
+    georef: GeorefSource,
+    rpc: RpcState,
     total_meta_bytes: usize,
     parsed_tag_bytes: usize,
     /// Byte budget applied independently to `total_meta_bytes` and `parsed_tag_bytes`.
@@ -708,8 +631,8 @@ struct CogParseState {
 }
 
 impl CogParseState {
-    fn new() -> Self {
-        Self::with_budget(MAX_COG_METADATA_BYTES, 0, 0)
+    fn new(limits: &ParseLimits) -> Self {
+        Self::with_budget(limits.max_metadata_bytes, 0, 0)
     }
 
     /// State that continues charging against an existing budget (e.g. across GTG grids), so the
@@ -717,16 +640,15 @@ impl CogParseState {
     fn with_budget(meta_limit: usize, parsed_tag_bytes: usize, total_meta_bytes: usize) -> Self {
         Self {
             ifds: Vec::with_capacity(8),
-            ifd_offsets: Vec::with_capacity(8),
             mask_ifds: Vec::new(),
             geo_keys: GeoKeys::default(),
-            nodata: ParsedNodata::Absent,
+            nodata: None,
             gdal_metadata_xml: None,
             color_map: None,
-            base_grid: None,
-            base_gcp_poly: None,
-            georef: Georef::Affine,
-            rpc: None,
+            base_transform: None,
+            base_size: (0, 0),
+            georef: GeorefSource::None,
+            rpc: RpcState::Absent,
             total_meta_bytes,
             parsed_tag_bytes,
             meta_limit,
@@ -737,12 +659,10 @@ impl CogParseState {
         let bytes = usize::try_from(count)
             .ok()
             .and_then(|n| n.checked_mul(out_elem_bytes))
-            .ok_or(TiffError::Corrupt("TIFF tag array size overflow"))?;
+            .ok_or(TiffError::limit("max_metadata_bytes"))?;
         self.parsed_tag_bytes = self.parsed_tag_bytes.saturating_add(bytes);
         if self.parsed_tag_bytes > self.meta_limit {
-            return Err(TiffError::Corrupt(
-                "cumulative TIFF tag parsing exceeds metadata budget (default 64 MiB limit)",
-            ));
+            return Err(TiffError::limit("max_metadata_bytes"));
         }
         Ok(())
     }
@@ -750,11 +670,21 @@ impl CogParseState {
     fn charge_meta_bytes(&mut self, bytes: usize) -> Result<(), TiffError> {
         self.total_meta_bytes = self.total_meta_bytes.saturating_add(bytes);
         if self.total_meta_bytes > self.meta_limit {
-            return Err(TiffError::Corrupt(
-                "cumulative TIFF IFD metadata exceeds metadata budget (default 64 MiB limit)",
-            ));
+            return Err(TiffError::limit("max_metadata_bytes"));
         }
         Ok(())
+    }
+
+    /// Charge the per-band storage `finalize_cog_index` is about to allocate. Shared by every
+    /// traversal so the budget is accounted identically. (The raw `GDAL_METADATA` text is not
+    /// retained by the index itself; callers that return a copy, like the GTG grid parser,
+    /// charge that copy separately.)
+    fn charge_index_finalization(&mut self) -> Result<(), TiffError> {
+        let n_bands = self
+            .ifds
+            .first()
+            .map_or(0, |i| usize::from(i.layout.samples_per_pixel));
+        self.charge_meta_bytes(n_bands.saturating_mul(core::mem::size_of::<BandInfo>()))
     }
 }
 
@@ -800,7 +730,7 @@ struct RawIfdTags {
     georef: RawIfdGeoref,
     color_map: Option<Vec<[u8; 4]>>,
     gdal_metadata_xml: Option<String>,
-    nodata: ParsedNodata,
+    nodata: Option<Nodata>,
 }
 
 impl Default for RawIfdTags {
@@ -834,7 +764,7 @@ impl Default for RawIfdTags {
             georef: RawIfdGeoref::default(),
             color_map: None,
             gdal_metadata_xml: None,
-            nodata: ParsedNodata::Absent,
+            nodata: None,
         }
     }
 }
@@ -851,7 +781,7 @@ impl Default for RawIfdTags {
 ///   `[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?` (rolling back an incomplete exponent with
 ///   no digits, matching C `strtod`).
 /// - Returns `None` when the string is empty or has no numeric prefix (e.g. `"none"`).
-pub fn parse_gdal_nodata(raw: &str) -> Option<f64> {
+pub(crate) fn parse_gdal_nodata(raw: &str) -> Option<f64> {
     let trimmed = raw.split('\0').next().unwrap_or(raw).trim_start();
     if trimmed.is_empty() {
         return None;
@@ -925,285 +855,228 @@ pub fn parse_gdal_nodata(raw: &str) -> Option<f64> {
 
 #[inline]
 fn to_u32(v: u64) -> Result<u32, TiffError> {
-    u32::try_from(v).map_err(|_| TiffError::Corrupt("IFD integer tag exceeds u32::MAX"))
+    u32::try_from(v).map_err(|_| TiffError::corrupt("IFD integer tag exceeds u32::MAX"))
 }
 
 #[inline]
 fn to_u16(v: u64) -> Result<u16, TiffError> {
-    u16::try_from(v).map_err(|_| TiffError::Corrupt("IFD integer tag exceeds u16::MAX"))
+    u16::try_from(v).map_err(|_| TiffError::corrupt("IFD integer tag exceeds u16::MAX"))
 }
 
+/// Decode every entry of one IFD. Out-of-line values that are not resident are appended to
+/// `missing` (the tag keeps its default) so one pass reports every knowable range.
 fn decode_ifd_tags(
     r: &Reader<'_>,
     entries: &[TagEntry],
     state: &mut CogParseState,
     is_first_image_ifd: bool,
-    mut missing: Option<&mut Vec<(u64, u64)>>,
+    ifd_offset: u64,
+    missing: &mut Vec<ByteRange>,
 ) -> Result<RawIfdTags, TiffError> {
     let mut raw = RawIfdTags::default();
-    let mut has_tile_offsets = false;
-    let mut has_tile_counts = false;
-    let mut has_strip_offsets = false;
-    let mut has_strip_counts = false;
-
-    macro_rules! try_read {
-        ($expr:expr) => {
-            match $expr {
-                Ok(v) => v,
-                Err(TiffError::NeedRange { offset, end }) => {
-                    if let Some(ref mut m) = missing {
-                        m.push((offset, end));
-                        continue;
-                    }
-                    return Err(TiffError::NeedRange { offset, end });
-                }
-                Err(e) => return Err(e),
-            }
-        };
-    }
-
     // Reject duplicate array/metadata tags within the same IFD (disallowed by TIFF 6.0 §2,
     // prevents transient CPU & allocation amplification from repeated value_offset=0 reads).
     let mut seen_tags: Vec<u16> = Vec::with_capacity(entries.len().min(32));
     for entry in entries {
         if is_recognized_tag(entry.tag) {
             if seen_tags.contains(&entry.tag) {
-                return Err(TiffError::Corrupt("duplicate TIFF tag in IFD"));
+                return Err(TiffError::corrupt("duplicate TIFF tag in IFD")
+                    .in_ifd(Some(entry.tag), ifd_offset));
             }
             seen_tags.push(entry.tag);
         }
-        match entry.tag {
-            TAG_NEW_SUBFILE_TYPE => raw.subfile_type = to_u32(try_read!(entry.read_u64_scalar(r)))?,
-            TAG_IMAGE_WIDTH => raw.width = to_u32(try_read!(entry.read_u64_scalar(r)))?,
-            TAG_IMAGE_LENGTH => raw.height = to_u32(try_read!(entry.read_u64_scalar(r)))?,
-            TAG_BITS_PER_SAMPLE => {
-                state.charge_tag(entry.count, 2)?;
-                raw.bits_per_sample = Some(try_read!(entry.read_typed_vec::<u16>(r)));
-            }
-            TAG_COMPRESSION => {
-                let code = to_u16(try_read!(entry.read_u64_scalar(r)))?;
-                raw.compression = match code {
-                    1 => Compression::None,
-                    5 => Compression::Lzw,
-                    7 => Compression::Jpeg,
-                    8 | 32946 => Compression::Deflate,
-                    32773 => Compression::PackBits,
-                    34887 => Compression::Lerc,
-                    50000 => Compression::Zstd,
-                    50001 => Compression::Webp,
-                    50002 | 52546 => Compression::Jxl,
-                    other => return Err(TiffError::UnsupportedCompression(other)),
-                };
-            }
-            TAG_PHOTOMETRIC => raw.photometric = to_u16(try_read!(entry.read_u64_scalar(r)))?,
-            TAG_YCBCR_COEFFICIENTS => {
-                if entry.ty == TYPE_RATIONAL && entry.count == 3 {
-                    let vals = try_read!(entry.read_rationals(r));
-                    raw.ycbcr_coefficients = Some([vals[0], vals[1], vals[2]]);
-                } else {
-                    raw.ycbcr_tags_invalid = true;
-                }
-            }
-            TAG_YCBCR_SUBSAMPLING if entry.count == 2 => {
-                let vals = try_read!(entry.read_typed_vec::<u16>(r));
-                if vals.len() == 2 {
-                    raw.ycbcr_subsampling = Some([vals[0], vals[1]]);
-                }
-            }
-            TAG_REFERENCE_BLACK_WHITE => {
-                if entry.ty == TYPE_RATIONAL && entry.count == 6 {
-                    let vals = try_read!(entry.read_rationals(r));
-                    raw.reference_black_white =
-                        Some([vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]]);
-                } else {
-                    raw.ycbcr_tags_invalid = true;
-                }
-            }
-            TAG_COLOR_MAP
-                if is_first_image_ifd
-                    && state.color_map.is_none()
-                    && raw.color_map.is_none()
-                    && entry.count > 0
-                    && entry.count % 3 == 0
-                    && entry.count <= 3 * 65_536 =>
-            {
-                state.charge_tag(entry.count, 2)?;
-                let vals = try_read!(entry.read_typed_vec::<u16>(r));
-                let n = vals.len() / 3;
-                let mut lut = Vec::with_capacity(n);
-                for i in 0..n {
-                    let r_c = (vals[i] >> 8) as u8;
-                    let g_c = (vals[n + i] >> 8) as u8;
-                    let b_c = (vals[2 * n + i] >> 8) as u8;
-                    lut.push([r_c, g_c, b_c, 255]);
-                }
-                if !lut.is_empty() {
-                    raw.color_map = Some(lut);
-                }
-            }
-            TAG_STRIP_OFFSETS => {
-                has_strip_offsets = true;
-                state.charge_tag(entry.count, 8)?;
-                raw.strip_offsets =
-                    Some(try_read!(entry.read_typed_vec::<u64>(r)).into_boxed_slice());
-            }
-            TAG_SAMPLES_PER_PIXEL => {
-                raw.samples_per_pixel = to_u16(try_read!(entry.read_u64_scalar(r)))?;
-            }
-            TAG_ROWS_PER_STRIP => {
-                raw.rows_per_strip =
-                    try_read!(entry.read_u64_scalar(r)).min(u32::MAX as u64) as u32;
-            }
-            TAG_STRIP_BYTE_COUNTS => {
-                has_strip_counts = true;
-                state.charge_tag(entry.count, 4)?;
-                raw.strip_byte_counts =
-                    Some(try_read!(entry.read_typed_vec::<u32>(r)).into_boxed_slice());
-            }
-            TAG_PLANAR_CONFIG => {
-                raw.planar_config = match try_read!(entry.read_u64_scalar(r)) {
-                    1 => PlanarConfig::Chunky,
-                    2 => PlanarConfig::Planar,
-                    _ => return Err(TiffError::Corrupt("invalid PlanarConfiguration")),
-                };
-            }
-            TAG_PREDICTOR => {
-                let code = to_u16(try_read!(entry.read_u64_scalar(r)))?;
-                raw.predictor = match code {
-                    1 => Predictor::None,
-                    2 => Predictor::HorizontalInt,
-                    3 => Predictor::FloatingPoint,
-                    other => return Err(TiffError::UnsupportedPredictor(other)),
-                };
-            }
-            TAG_TILE_WIDTH => raw.tile_width = to_u32(try_read!(entry.read_u64_scalar(r)))?,
-            TAG_TILE_LENGTH => raw.tile_height = to_u32(try_read!(entry.read_u64_scalar(r)))?,
-            TAG_TILE_OFFSETS => {
-                has_tile_offsets = true;
-                state.charge_tag(entry.count, 8)?;
-                raw.tile_offsets =
-                    Some(try_read!(entry.read_typed_vec::<u64>(r)).into_boxed_slice());
-            }
-            TAG_TILE_BYTE_COUNTS => {
-                has_tile_counts = true;
-                state.charge_tag(entry.count, 4)?;
-                raw.tile_byte_counts =
-                    Some(try_read!(entry.read_typed_vec::<u32>(r)).into_boxed_slice());
-            }
-            TAG_EXTRA_SAMPLES => {
-                state.charge_tag(entry.count, 2)?;
-                raw.extra_samples = try_read!(entry.read_typed_vec::<u16>(r));
-            }
-            TAG_SAMPLE_FORMAT => {
-                state.charge_tag(entry.count, 2)?;
-                raw.sample_format = Some(try_read!(entry.read_typed_vec::<u16>(r)));
-            }
-            TAG_JPEG_TABLES => {
-                if !matches!(entry.ty, TYPE_UNDEFINED | TYPE_BYTE)
-                    || entry.count > MAX_JPEG_TABLES_BYTES as u64
-                {
-                    return Err(TiffError::Corrupt("JPEGTables exceeds 64 KiB limit"));
-                }
-                state.charge_tag(entry.count, 1)?;
-                raw.jpeg_tables = Some(try_read!(entry.read_bytes(r)));
-            }
-            TAG_LERC_PARAMETERS if entry.count >= 2 && entry.count <= 16 => {
-                state.charge_tag(entry.count, 8)?;
-                match entry.read_typed_vec::<u64>(r) {
-                    Ok(vals) => {
-                        if vals.len() >= 2 {
-                            raw.lerc_additional = vals[1] as u32;
-                        }
-                    }
-                    Err(TiffError::NeedRange { offset, end }) => {
-                        if let Some(ref mut m) = missing {
-                            m.push((offset, end));
-                        } else {
-                            return Err(TiffError::NeedRange { offset, end });
-                        }
-                    }
-                    Err(e @ TiffError::NeedMoreBytes { .. }) => return Err(e),
-                    Err(_) => {}
-                }
-            }
-            TAG_RPC_COEFFICIENT if is_first_image_ifd => {
-                raw.georef.rpc_present = true;
-                if entry.ty == TYPE_DOUBLE && entry.count == 92 {
-                    state.charge_tag(entry.count, 8)?;
-                    raw.rpc_tag_doubles = Some(try_read!(entry.read_typed_vec::<f64>(r)));
-                }
-            }
-            TAG_MODEL_PIXEL_SCALE if is_first_image_ifd => {
-                state.charge_tag(entry.count, 8)?;
-                raw.georef.pixel_scale = Some(try_read!(entry.read_typed_vec::<f64>(r)));
-            }
-            TAG_MODEL_TIEPOINT if is_first_image_ifd => {
-                state.charge_tag(entry.count, 8)?;
-                raw.georef.tiepoint = Some(try_read!(entry.read_typed_vec::<f64>(r)));
-            }
-            TAG_MODEL_TRANSFORMATION if is_first_image_ifd => {
-                state.charge_tag(entry.count, 8)?;
-                raw.georef.model_transform = Some(try_read!(entry.read_typed_vec::<f64>(r)));
-            }
-            TAG_GEO_KEY_DIRECTORY if is_first_image_ifd => {
-                state.charge_tag(entry.count, 2)?;
-                raw.georef.raw_geo_keys = Some(try_read!(entry.read_typed_vec::<u16>(r)));
-            }
-            TAG_GEO_DOUBLE_PARAMS if is_first_image_ifd => {
-                state.charge_tag(entry.count, 8)?;
-                raw.georef.double_params = try_read!(entry.read_typed_vec::<f64>(r));
-            }
-            TAG_GEO_ASCII_PARAMS if is_first_image_ifd => {
-                if entry.ty != TYPE_ASCII {
-                    return Err(TiffError::Corrupt(
-                        "unexpected TIFF field type for GeoAsciiParamsTag",
-                    ));
-                }
-                state.charge_tag(entry.count, 1)?;
-                raw.georef.ascii_params = Some(try_read!(entry.read_bytes(r)));
-            }
-            TAG_GDAL_METADATA if is_first_image_ifd => {
-                state.charge_tag(entry.count, 1)?;
-                raw.gdal_metadata_xml = Some(try_read!(entry.read_ascii(r)));
-            }
-            TAG_GDAL_NODATA if is_first_image_ifd => {
-                state.charge_tag(entry.count, 1)?;
-                let s = try_read!(entry.read_ascii(r));
-                let clean = s.split('\0').next().unwrap_or("").trim();
-                raw.nodata = if let Ok(v) = clean.parse::<i128>()
-                    && (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&v)
-                {
-                    // Integer zero loses the sign and would acquire an unsigned view.
-                    if v == 0 && clean.starts_with('-') {
-                        ParsedNodata::NegativeZero
-                    } else {
-                        ParsedNodata::Integer(v)
-                    }
-                } else if let Some(v) = parse_gdal_nodata(&s) {
-                    ParsedNodata::Float(v)
-                } else if s.is_empty() {
-                    ParsedNodata::Absent
-                } else {
-                    ParsedNodata::Raw(s)
-                };
-            }
-            _ => {}
-        }
-    }
-    if is_first_image_ifd && (raw.subfile_type & 4) == 0 {
-        let has_data =
-            (has_tile_offsets && has_tile_counts) || (has_strip_offsets && has_strip_counts);
-        // Out-of-line (not yet resident) values make zeros/absences unreliable: only judge once
-        // nothing is outstanding, otherwise report `NeedsRanges` first.
-        if missing.as_deref().is_some_and(Vec::is_empty)
-            && (raw.width == 0 || raw.height == 0 || !has_data)
-        {
-            return Err(TiffError::Corrupt(
-                "IFD 0 missing required image dimensions or tile/strip tables",
-            ));
+        match decode_tag(r, entry, state, &mut raw, is_first_image_ifd) {
+            Ok(()) => {}
+            Err(Fault::Missing(range)) => missing.push(range),
+            Err(Fault::Error(e)) => return Err(e.in_ifd(Some(entry.tag), ifd_offset)),
         }
     }
     Ok(raw)
+}
+
+fn decode_tag(
+    r: &Reader<'_>,
+    entry: &TagEntry,
+    state: &mut CogParseState,
+    raw: &mut RawIfdTags,
+    is_first_image_ifd: bool,
+) -> Result<(), Fault> {
+    match entry.tag {
+        TAG_NEW_SUBFILE_TYPE => raw.subfile_type = to_u32(entry.read_u64_scalar(r)?)?,
+        TAG_IMAGE_WIDTH => raw.width = to_u32(entry.read_u64_scalar(r)?)?,
+        TAG_IMAGE_LENGTH => raw.height = to_u32(entry.read_u64_scalar(r)?)?,
+        TAG_BITS_PER_SAMPLE => {
+            state.charge_tag(entry.count, 2)?;
+            raw.bits_per_sample = Some(entry.read_typed_vec::<u16>(r)?);
+        }
+        TAG_COMPRESSION => {
+            raw.compression = Compression::from_code(to_u16(entry.read_u64_scalar(r)?)?);
+        }
+        TAG_PHOTOMETRIC => raw.photometric = to_u16(entry.read_u64_scalar(r)?)?,
+        TAG_YCBCR_COEFFICIENTS => {
+            if entry.ty == TYPE_RATIONAL && entry.count == 3 {
+                let vals = entry.read_rationals(r)?;
+                raw.ycbcr_coefficients = Some([vals[0], vals[1], vals[2]]);
+            } else {
+                raw.ycbcr_tags_invalid = true;
+            }
+        }
+        TAG_YCBCR_SUBSAMPLING if entry.count == 2 => {
+            let vals = entry.read_typed_vec::<u16>(r)?;
+            if vals.len() == 2 {
+                raw.ycbcr_subsampling = Some([vals[0], vals[1]]);
+            }
+        }
+        TAG_REFERENCE_BLACK_WHITE => {
+            if entry.ty == TYPE_RATIONAL && entry.count == 6 {
+                let vals = entry.read_rationals(r)?;
+                raw.reference_black_white =
+                    Some([vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]]);
+            } else {
+                raw.ycbcr_tags_invalid = true;
+            }
+        }
+        TAG_COLOR_MAP
+            if is_first_image_ifd
+                && state.color_map.is_none()
+                && raw.color_map.is_none()
+                && entry.count > 0
+                && entry.count.is_multiple_of(3)
+                && entry.count <= 3 * 65_536 =>
+        {
+            state.charge_tag(entry.count, 2)?;
+            let vals = entry.read_typed_vec::<u16>(r)?;
+            let n = vals.len() / 3;
+            let mut lut = Vec::with_capacity(n);
+            for i in 0..n {
+                let r_c = (vals[i] >> 8) as u8;
+                let g_c = (vals[n + i] >> 8) as u8;
+                let b_c = (vals[2 * n + i] >> 8) as u8;
+                lut.push([r_c, g_c, b_c, 255]);
+            }
+            if !lut.is_empty() {
+                raw.color_map = Some(lut);
+            }
+        }
+        TAG_STRIP_OFFSETS => {
+            state.charge_tag(entry.count, 8)?;
+            raw.strip_offsets = Some(entry.read_typed_vec::<u64>(r)?.into_boxed_slice());
+        }
+        TAG_SAMPLES_PER_PIXEL => {
+            raw.samples_per_pixel = to_u16(entry.read_u64_scalar(r)?)?;
+        }
+        TAG_ROWS_PER_STRIP => {
+            raw.rows_per_strip = entry.read_u64_scalar(r)?.min(u32::MAX as u64) as u32;
+        }
+        TAG_STRIP_BYTE_COUNTS => {
+            state.charge_tag(entry.count, 4)?;
+            raw.strip_byte_counts = Some(entry.read_typed_vec::<u32>(r)?.into_boxed_slice());
+        }
+        TAG_PLANAR_CONFIG => {
+            raw.planar_config = match entry.read_u64_scalar(r)? {
+                1 => PlanarConfig::Chunky,
+                2 => PlanarConfig::Planar,
+                _ => return Err(TiffError::corrupt("invalid PlanarConfiguration").into()),
+            };
+        }
+        TAG_PREDICTOR => {
+            raw.predictor = match to_u16(entry.read_u64_scalar(r)?)? {
+                1 => Predictor::None,
+                2 => Predictor::HorizontalInt,
+                3 => Predictor::FloatingPoint,
+                other => return Err(Unsupported::Predictor(other).into()),
+            };
+        }
+        TAG_TILE_WIDTH => raw.tile_width = to_u32(entry.read_u64_scalar(r)?)?,
+        TAG_TILE_LENGTH => raw.tile_height = to_u32(entry.read_u64_scalar(r)?)?,
+        TAG_TILE_OFFSETS => {
+            state.charge_tag(entry.count, 8)?;
+            raw.tile_offsets = Some(entry.read_typed_vec::<u64>(r)?.into_boxed_slice());
+        }
+        TAG_TILE_BYTE_COUNTS => {
+            state.charge_tag(entry.count, 4)?;
+            raw.tile_byte_counts = Some(entry.read_typed_vec::<u32>(r)?.into_boxed_slice());
+        }
+        TAG_EXTRA_SAMPLES => {
+            state.charge_tag(entry.count, 2)?;
+            raw.extra_samples = entry.read_typed_vec::<u16>(r)?;
+        }
+        TAG_SAMPLE_FORMAT => {
+            state.charge_tag(entry.count, 2)?;
+            raw.sample_format = Some(entry.read_typed_vec::<u16>(r)?);
+        }
+        TAG_JPEG_TABLES => {
+            if !matches!(entry.ty, TYPE_UNDEFINED | TYPE_BYTE) {
+                return Err(TiffError::corrupt("unexpected TIFF field type for JPEGTables").into());
+            }
+            if entry.count > MAX_JPEG_TABLES_BYTES as u64 {
+                return Err(TiffError::limit("max_jpeg_tables_bytes").into());
+            }
+            state.charge_tag(entry.count, 1)?;
+            raw.jpeg_tables = Some(entry.read_bytes(r)?);
+        }
+        TAG_LERC_PARAMETERS if entry.count >= 2 && entry.count <= 16 => {
+            state.charge_tag(entry.count, 8)?;
+            match entry.read_typed_vec::<u64>(r) {
+                Ok(vals) => {
+                    if vals.len() >= 2 {
+                        raw.lerc_additional = vals[1] as u32;
+                    }
+                }
+                Err(f @ (Fault::Missing(_) | Fault::Error(TiffError::Truncated { .. }))) => {
+                    return Err(f);
+                }
+                // A malformed LercParameters tag leaves plain LERC.
+                Err(Fault::Error(_)) => {}
+            }
+        }
+        TAG_RPC_COEFFICIENT if is_first_image_ifd => {
+            raw.georef.rpc_present = true;
+            if entry.ty == TYPE_DOUBLE && entry.count == 92 {
+                state.charge_tag(entry.count, 8)?;
+                raw.rpc_tag_doubles = Some(entry.read_typed_vec::<f64>(r)?);
+            }
+        }
+        TAG_MODEL_PIXEL_SCALE if is_first_image_ifd => {
+            state.charge_tag(entry.count, 8)?;
+            raw.georef.pixel_scale = Some(entry.read_typed_vec::<f64>(r)?);
+        }
+        TAG_MODEL_TIEPOINT if is_first_image_ifd => {
+            state.charge_tag(entry.count, 8)?;
+            raw.georef.tiepoint = Some(entry.read_typed_vec::<f64>(r)?);
+        }
+        TAG_MODEL_TRANSFORMATION if is_first_image_ifd => {
+            state.charge_tag(entry.count, 8)?;
+            raw.georef.model_transform = Some(entry.read_typed_vec::<f64>(r)?);
+        }
+        TAG_GEO_KEY_DIRECTORY if is_first_image_ifd => {
+            state.charge_tag(entry.count, 2)?;
+            raw.georef.raw_geo_keys = Some(entry.read_typed_vec::<u16>(r)?);
+        }
+        TAG_GEO_DOUBLE_PARAMS if is_first_image_ifd => {
+            state.charge_tag(entry.count, 8)?;
+            raw.georef.double_params = entry.read_typed_vec::<f64>(r)?;
+        }
+        TAG_GEO_ASCII_PARAMS if is_first_image_ifd => {
+            if entry.ty != TYPE_ASCII {
+                return Err(
+                    TiffError::corrupt("unexpected TIFF field type for GeoAsciiParamsTag").into(),
+                );
+            }
+            state.charge_tag(entry.count, 1)?;
+            raw.georef.ascii_params = Some(entry.read_bytes(r)?);
+        }
+        TAG_GDAL_METADATA if is_first_image_ifd => {
+            state.charge_tag(entry.count, 1)?;
+            raw.gdal_metadata_xml = Some(entry.read_ascii(r)?);
+        }
+        TAG_GDAL_NODATA if is_first_image_ifd => {
+            state.charge_tag(entry.count, 1)?;
+            raw.nodata = Nodata::parse(entry.read_ascii(r)?);
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 struct RawBlockTables {
@@ -1219,34 +1092,27 @@ struct RawBlockTables {
 }
 
 struct ResolvedBlockTable {
-    tile_width: u32,
-    tile_height: u32,
+    block_width: u32,
+    block_height: u32,
     tiles_across: u32,
     tiles_down: u32,
-    is_stripped: bool,
-    offsets: Box<[u64]>,
-    byte_counts: Box<[u32]>,
+    chunking: Chunking,
+    tiles: Box<[TileEntry]>,
 }
 
+/// Pick the tile or strip table (tiles win when `TileWidth`/`TileLength` are set), check it
+/// covers the grid, and zip offsets with byte counts. `Ok(None)`: no complete table.
 fn resolve_ifd_block_table(
     raw: RawBlockTables,
     planes: u64,
-    short_tiled_err: &'static str,
-    short_stripped_err: &'static str,
+    short_err: &'static str,
 ) -> Result<Option<ResolvedBlockTable>, TiffError> {
-    let (tile_width, tile_height, is_stripped, offsets, byte_counts, short_err) =
+    let (block_width, block_height, chunking, offsets, byte_counts) =
         if raw.tile_width > 0 && raw.tile_height > 0 {
             let (Some(offs), Some(cnts)) = (raw.tile_offsets, raw.tile_byte_counts) else {
                 return Ok(None);
             };
-            (
-                raw.tile_width,
-                raw.tile_height,
-                false,
-                offs,
-                cnts,
-                short_tiled_err,
-            )
+            (raw.tile_width, raw.tile_height, Chunking::Tiles, offs, cnts)
         } else if raw.width > 0
             && raw.height > 0
             && let (Some(offs), Some(cnts)) = (raw.strip_offsets, raw.strip_byte_counts)
@@ -1256,48 +1122,73 @@ fn resolve_ifd_block_table(
             } else {
                 raw.rows_per_strip
             };
-            (raw.width, rps, true, offs, cnts, short_stripped_err)
+            (
+                raw.width,
+                rps,
+                Chunking::Strips {
+                    rows_per_strip: rps,
+                },
+                offs,
+                cnts,
+            )
         } else {
             return Ok(None);
         };
 
-    let tiles_across = raw.width.div_ceil(tile_width);
-    let tiles_down = raw.height.div_ceil(tile_height);
+    let tiles_across = raw.width.div_ceil(block_width);
+    let tiles_down = raw.height.div_ceil(block_height);
     let expected = (tiles_across as u64)
         .checked_mul(tiles_down as u64)
         .and_then(|n| n.checked_mul(planes))
-        .ok_or(TiffError::Corrupt("tile grid count overflow"))?;
+        .ok_or(TiffError::corrupt("tile grid count overflow"))?;
     if (offsets.len() as u64) < expected || (byte_counts.len() as u64) < expected {
-        return Err(TiffError::Corrupt(short_err));
+        return Err(TiffError::corrupt(short_err));
     }
-    let exp = expected as usize;
-    let offsets = if offsets.len() > exp {
-        offsets[..exp].into()
-    } else {
-        offsets
-    };
-    let byte_counts = if byte_counts.len() > exp {
-        byte_counts[..exp].into()
-    } else {
-        byte_counts
-    };
+    let tiles = offsets
+        .iter()
+        .zip(byte_counts.iter())
+        .take(expected as usize)
+        .map(|(&offset, &len)| {
+            if len > 0 && offset.checked_add(u64::from(len)).is_none() {
+                return Err(TiffError::corrupt("tile byte range overflows u64"));
+            }
+            Ok(TileEntry { offset, len })
+        })
+        .collect::<Result<Box<[TileEntry]>, TiffError>>()?;
     Ok(Some(ResolvedBlockTable {
-        tile_width,
-        tile_height,
+        block_width,
+        block_height,
         tiles_across,
         tiles_down,
-        is_stripped,
-        offsets,
-        byte_counts,
+        chunking,
+        tiles,
     }))
+}
+
+impl RawIfdTags {
+    /// Move the block-table fields out for [`resolve_ifd_block_table`].
+    fn take_block_tables(&mut self) -> RawBlockTables {
+        RawBlockTables {
+            width: self.width,
+            height: self.height,
+            tile_width: self.tile_width,
+            tile_height: self.tile_height,
+            rows_per_strip: self.rows_per_strip,
+            tile_offsets: self.tile_offsets.take(),
+            tile_byte_counts: self.tile_byte_counts.take(),
+            strip_offsets: self.strip_offsets.take(),
+            strip_byte_counts: self.strip_byte_counts.take(),
+        }
+    }
 }
 
 /// Capture internal transparency mask IFDs (bit 2 of `NewSubfileType == 4`),
 /// supporting both tiled and stripped mask IFDs.
 fn try_build_mask_ifd(
-    raw: RawIfdTags,
+    mut raw: RawIfdTags,
+    ifd_offset: u64,
     state: &mut CogParseState,
-) -> Result<Option<MaskIfdMeta>, TiffError> {
+) -> Result<Option<MaskIfd>, TiffError> {
     let mask_bps = raw
         .bits_per_sample
         .as_deref()
@@ -1312,65 +1203,42 @@ fn try_build_mask_ifd(
         SampleType::Uint8
     };
     if !raw.predictor.is_supported_for(mask_sample_type) {
-        return Err(TiffError::UnsupportedPredictorForSampleType {
-            predictor: raw.predictor.tiff_code(),
-            predictor_name: raw.predictor.name(),
-            sample_type: sample_type_label(mask_sample_type),
-        });
+        return Err(Unsupported::PredictorForSampleType {
+            predictor: raw.predictor,
+            sample_type: mask_sample_type,
+        }
+        .into());
     }
 
-    let Some(ResolvedBlockTable {
-        tile_width,
-        tile_height,
-        tiles_across: ta,
-        tiles_down: td,
-        is_stripped,
-        offsets: offs,
-        byte_counts: cnts,
-    }) = resolve_ifd_block_table(
-        RawBlockTables {
-            width: raw.width,
-            height: raw.height,
-            tile_width: raw.tile_width,
-            tile_height: raw.tile_height,
-            rows_per_strip: raw.rows_per_strip,
-            tile_offsets: raw.tile_offsets,
-            tile_byte_counts: raw.tile_byte_counts,
-            strip_offsets: raw.strip_offsets,
-            strip_byte_counts: raw.strip_byte_counts,
-        },
+    let Some(table) = resolve_ifd_block_table(
+        raw.take_block_tables(),
         1,
-        "mask IFD tile offset/byte-count table shorter than tile grid",
-        "mask IFD strip offset/byte-count table shorter than strip count",
+        "mask IFD block table shorter than its block grid",
     )?
     else {
         return Ok(None);
     };
-    let bytes = offs
-        .len()
-        .saturating_mul(8)
-        .saturating_add(cnts.len().saturating_mul(4));
-    state.charge_meta_bytes(bytes)?;
-    Ok(Some(MaskIfdMeta {
+    state.charge_meta_bytes(
+        table
+            .tiles
+            .len()
+            .saturating_mul(core::mem::size_of::<TileEntry>()),
+    )?;
+    Ok(Some(MaskIfd {
+        offset: ifd_offset,
         width: raw.width,
         height: raw.height,
-        tile_width,
-        tile_height,
-        tiles_across: ta,
-        tiles_down: td,
-        bits_per_sample: mask_bps,
-        compression: raw.compression,
-        predictor: raw.predictor,
-        is_stripped,
+        tiles_across: table.tiles_across,
+        tiles_down: table.tiles_down,
         layout: MaskBlockLayout {
-            tile_width,
-            tile_height,
+            block_width: table.block_width,
+            block_height: table.block_height,
+            chunking: table.chunking,
             bits_per_sample: mask_bps,
             compression: raw.compression,
             predictor: raw.predictor,
         },
-        tile_offsets: offs,
-        tile_byte_counts: cnts,
+        tiles: table.tiles,
     }))
 }
 
@@ -1378,25 +1246,17 @@ fn resolve_sample_type(
     bits_per_sample: Option<&[u16]>,
     sample_format: Option<&[u16]>,
 ) -> Result<SampleType, TiffError> {
-    let uniform = |slice: Option<&[u16]>, default: u16, msg: &'static str| match slice {
+    let uniform = |slice: Option<&[u16]>, default: u16| match slice {
         Some(v) if !v.is_empty() => {
             if v.iter().any(|&x| x != v[0]) {
-                return Err(TiffError::Corrupt(msg));
+                return Err(TiffError::from(Unsupported::HeterogeneousBands));
             }
             Ok(v[0])
         }
         _ => Ok(default),
     };
-    let bps = uniform(
-        bits_per_sample,
-        0,
-        "heterogeneous BitsPerSample across bands is not supported",
-    )?;
-    let fmt = uniform(
-        sample_format,
-        1,
-        "heterogeneous SampleFormat across bands is not supported",
-    )?;
+    let bps = uniform(bits_per_sample, 0)?;
+    let fmt = uniform(sample_format, 1)?;
     match (fmt, bps) {
         (1, 1) => Ok(SampleType::Uint1),
         (1, 4) => Ok(SampleType::Uint4),
@@ -1416,225 +1276,175 @@ fn resolve_sample_type(
         (5, 64) => Ok(SampleType::CInt32),
         (6, 64) => Ok(SampleType::CFloat32),
         (6, 128) => Ok(SampleType::CFloat64),
-        _ => Err(TiffError::UnsupportedSampleFormat {
+        _ => Err(Unsupported::SampleFormat {
             format: fmt,
             bits: bps,
-        }),
+        }
+        .into()),
     }
 }
 
-/// Resolve GeoKeys, pixel-to-CRS affine transform, inverse affine, and optional GCP polynomial
-/// for the current image IFD (both full-resolution IFD 0 and overview IFDs).
-fn extract_ifd_georef(
+/// The full-resolution transform: decode GeoKeys, then try `ModelTransformation`, scale +
+/// tiepoint, GCPs, and finally the RPC tangent. Sets `state.georef`.
+fn full_res_transform(
     state: &mut CogParseState,
     georef: RawIfdGeoref,
-    width: u32,
-    height: u32,
-) -> Result<(Affine2D, Affine2D, Option<Box<crate::geo::GcpPoly>>), TiffError> {
-    let (pixel_to_crs, gcp_poly) = if state.ifds.is_empty() {
-        if let Some(rk) = georef.raw_geo_keys {
-            state.geo_keys =
-                parse_geo_keys(&rk, &georef.double_params, georef.ascii_params.as_deref());
+) -> Result<Option<PixelTransform>, TiffError> {
+    if let Some(rk) = georef.raw_geo_keys {
+        state.geo_keys = parse_geo_keys(&rk, &georef.double_params, georef.ascii_params.as_deref());
+    }
+    let pixel_is_point = state.geo_keys.raster_type == Some(2);
+    let affine = if let Some(m) = georef.model_transform {
+        if m.len() < 16 {
+            return Err(TiffError::Corrupt {
+                what: "ModelTransformation has fewer than 16 values",
+                tag: Some(TAG_MODEL_TRANSFORMATION),
+                ifd_offset: None,
+            });
         }
-        let (aff, poly) = if let Some(m) = georef.model_transform {
-            if m.len() < 16 {
-                return Err(TiffError::MissingGeoTransform);
-            }
-            let mut c = m[3];
-            let mut f = m[7];
-            // PixelIsPoint (GTRasterTypeGeoKey == 2) shifts origin by half pixel along both axes
-            if state.geo_keys.raster_type == Some(2) {
-                c -= 0.5 * (m[0] + m[1]);
-                f -= 0.5 * (m[4] + m[5]);
-            }
-            (
-                Affine2D {
-                    a: m[0],
-                    b: m[1],
-                    c,
-                    d: m[4],
-                    e: m[5],
-                    f,
-                },
-                None,
-            )
-        } else if let (Some(ps), Some(tp)) = (georef.pixel_scale.as_ref(), georef.tiepoint.as_ref())
-            && ps.len() >= 2
-            && ps[0].is_finite()
-            && ps[1].is_finite()
-            && ps[0] != 0.0
-            && ps[1] != 0.0
-            && tp.len() >= 6
-        {
-            let sx = ps[0];
-            let sy = -ps[1];
-            let mut c = tp[3] - tp[0] * sx;
-            let mut f = tp[4] - tp[1] * sy;
-            // PixelIsPoint (GTRasterTypeGeoKey == 2) shifts origin by half pixel
-            if state.geo_keys.raster_type == Some(2) {
-                c -= 0.5 * sx;
-                f -= 0.5 * sy;
-            }
-            (
-                Affine2D {
-                    a: sx,
-                    b: 0.0,
-                    c,
-                    d: 0.0,
-                    e: sy,
-                    f,
-                },
-                None,
-            )
-        } else if let Some(tp) = georef.tiepoint.as_ref()
-            && tp.len() >= 18
-        {
-            let fit = crate::geo::fit_gcps(tp, state.geo_keys.raster_type == Some(2))
-                .ok_or(TiffError::Corrupt("degenerate or collinear GCPs"))?;
-            state.georef = Georef::Gcp {
-                residual_px: fit.residual_px,
-            };
-            (fit.affine, fit.poly)
-        } else if let Some(tp) = georef.tiepoint.as_ref()
-            && tp.len() >= 12
-        {
-            return Err(TiffError::UnsupportedGcpGeoreferencing(tp.len() / 6));
-        } else if let Some(ref rpc_coeffs) = state.rpc
-            && let Some(aff) = rpc_coeffs.nominal_tangent_affine()
-        {
-            // RPC00B-only TIFF: valid georeferencing via WGS84 rational polynomial model,
-            // with nominal degrees-per-pixel tangent affine for IFD overview selection.
-            state.georef = Georef::RpcOnly;
-            (aff, None)
-        } else {
-            // Ungeoreferenced TIFF (U3) or degenerate/zero-scale RPC: allow pixel-space
-            // metadata, preview, and statistics while returning 400 on geographic routes.
-            state.georef = Georef::None {
-                rpc_unusable: georef.rpc_present,
-            };
-            state.rpc = None;
-            (
-                Affine2D {
-                    a: 1.0,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 0.0,
-                    e: 1.0,
-                    f: 0.0,
-                },
-                None,
-            )
+        let mut c = m[3];
+        let mut f = m[7];
+        // PixelIsPoint shifts the origin by half a pixel along both axes.
+        if pixel_is_point {
+            c -= 0.5 * (m[0] + m[1]);
+            f -= 0.5 * (m[4] + m[5]);
+        }
+        Affine2D {
+            a: m[0],
+            b: m[1],
+            c,
+            d: m[4],
+            e: m[5],
+            f,
+        }
+    } else if let (Some(ps), Some(tp)) = (georef.pixel_scale.as_ref(), georef.tiepoint.as_ref())
+        && ps.len() >= 2
+        && ps[0].is_finite()
+        && ps[1].is_finite()
+        && ps[0] != 0.0
+        && ps[1] != 0.0
+        && tp.len() >= 6
+    {
+        let sx = ps[0];
+        let sy = -ps[1];
+        let mut c = tp[3] - tp[0] * sx;
+        let mut f = tp[4] - tp[1] * sy;
+        if pixel_is_point {
+            c -= 0.5 * sx;
+            f -= 0.5 * sy;
+        }
+        Affine2D {
+            a: sx,
+            b: 0.0,
+            c,
+            d: 0.0,
+            e: sy,
+            f,
+        }
+    } else if let Some(tp) = georef.tiepoint.as_ref()
+        && tp.len() >= 18
+    {
+        let fit = crate::geo::fit_gcps(tp, pixel_is_point).ok_or(TiffError::Corrupt {
+            what: "degenerate or collinear GCPs",
+            tag: Some(TAG_MODEL_TIEPOINT),
+            ifd_offset: None,
+        })?;
+        state.georef = GeorefSource::Gcp {
+            residual_px: fit.residual_px(),
         };
-        state.base_grid = Some((aff, (width, height)));
-        state.base_gcp_poly = poly.clone();
-        (aff, poly.map(Box::new))
+        return Ok(Some(fit.into_transform()));
+    } else if let Some(tp) = georef.tiepoint.as_ref()
+        && tp.len() >= 12
+    {
+        return Err(Unsupported::TooFewGcps(tp.len() / 6).into());
+    } else if let Some(rpc) = state.rpc.valid() {
+        // RPC00B-only: the tangent affine approximates resolution for overview selection.
+        state.georef = GeorefSource::Rpc;
+        return Ok(PixelTransform::from_affine(rpc.tangent_affine()));
     } else {
-        let (base, (bw, bh)) = state.base_grid.ok_or(TiffError::MissingGeoTransform)?;
-        let scale_x = (bw as f64) / (width as f64);
-        let scale_y = (bh as f64) / (height as f64);
-        let aff = Affine2D {
-            a: base.a * scale_x,
-            b: base.b * scale_y,
-            c: base.c,
-            d: base.d * scale_x,
-            e: base.e * scale_y,
-            f: base.f,
-        };
-        let poly = state
-            .base_gcp_poly
-            .as_ref()
-            .map(|p| Box::new(p.scaled_for_overview(scale_x, scale_y)));
-        (aff, poly)
+        state.georef = GeorefSource::None;
+        return Ok(None);
     };
+    state.georef = GeorefSource::Affine;
+    PixelTransform::from_affine(affine)
+        .map(Some)
+        .ok_or(TiffError::corrupt("singular GeoTransform affine"))
+}
 
-    let crs_to_pixel = pixel_to_crs
-        .invert()
-        .ok_or(TiffError::Corrupt("singular GeoTransform affine"))?;
-    Ok((pixel_to_crs, crs_to_pixel, gcp_poly))
+/// Validated RPC from tag 50844, falling back to the `GDAL_METADATA` `RPC` domain.
+fn resolve_rpc(raw: &RawIfdTags, xml: Option<&str>) -> RpcState {
+    let (xml_items, pixel_is_area) = xml.map(extract_gdal_rpc_items).unwrap_or_default();
+    if !raw.georef.rpc_present && xml_items.is_empty() {
+        return RpcState::Absent;
+    }
+    let from_tag = raw
+        .rpc_tag_doubles
+        .as_deref()
+        .and_then(|vals| crate::rpc::parse_rpc_tag_50844(vals, pixel_is_area))
+        .and_then(|c| Rpc::new(c).ok());
+    let rpc = from_tag.or_else(|| {
+        let refs: Vec<(&str, &str)> = xml_items
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        crate::rpc::parse_rpc_gdal_metadata_items(&refs, pixel_is_area)
+            .and_then(|c| Rpc::new(c).ok())
+    });
+    match rpc {
+        Some(rpc) => RpcState::Valid(Box::new(rpc)),
+        None => RpcState::Invalid,
+    }
 }
 
 fn finalize_single_ifd(
     byte_order: ByteOrder,
-    current_ifd_offset: u64,
+    ifd_offset: u64,
     mut raw: RawIfdTags,
     state: &mut CogParseState,
 ) -> Result<(), TiffError> {
     // Capture internal transparency mask IFDs (bit 2 of NewSubfileType == 4).
     if (raw.subfile_type & 4) != 0 {
-        if let Some(mask) = try_build_mask_ifd(raw, state)? {
+        if let Some(mask) = try_build_mask_ifd(raw, ifd_offset, state)? {
             state.mask_ifds.push(mask);
         }
         return Ok(());
     }
 
-    // After the primary full-resolution image (IFD 0), only IFDs with the reduced-resolution
-    // bit set (`NewSubfileType & 1 != 0`, matching GDAL's rule) are overviews. Additional
-    // full-resolution pages (e.g. `NewSubfileType` absent/0 or page bit 2 in multi-page TIFFs
-    // or `APPEND_SUBDATASET=YES` GeoTIFFs) are separate pages and must be ignored.
-    if !state.ifds.is_empty() && (raw.subfile_type & 1) == 0 {
+    // After the primary full-resolution image, only IFDs with the reduced-resolution bit set
+    // (`NewSubfileType & 1 != 0`, GDAL's rule) are overviews. Further full-resolution pages
+    // (multi-page TIFFs, `APPEND_SUBDATASET=YES` GeoTIFFs) are separate images and ignored.
+    let is_full_res = state.ifds.is_empty();
+    if !is_full_res && (raw.subfile_type & 1) == 0 {
         return Ok(());
     }
 
-    // Refuse photometric interpretations that the renderer does not convert (e.g. CIELab,
-    // ICCLab, ITULab, CFA, LogL, LogLuv, CMYK) rather than serving raw color-space channels
-    // mislabelled as RGB/gray. Mask IFDs (`NewSubfileType & 4 != 0`) return above so
-    // `Photometric = 4` (TransparencyMask) on mask IFDs remains supported.
-    if !matches!(raw.photometric, 0 | 1 | 2 | 3 | 6) {
-        return Err(TiffError::UnsupportedPhotometric {
-            code: raw.photometric,
-            name: photometric_name(raw.photometric),
-        });
-    }
-
     // Only commit first-image-IFD metadata after mask IFDs have been skipped.
-    if state.ifds.is_empty() {
+    if is_full_res {
         if state.color_map.is_none() {
-            state.color_map = raw.color_map;
+            state.color_map = raw.color_map.take();
         }
         if state.gdal_metadata_xml.is_none() {
-            state.gdal_metadata_xml = raw.gdal_metadata_xml;
+            state.gdal_metadata_xml = raw.gdal_metadata_xml.take();
         }
-        state.nodata = raw.nodata;
-        let (xml_items, pixel_is_area) = state
-            .gdal_metadata_xml
-            .as_deref()
-            .map(extract_gdal_rpc_items)
-            .unwrap_or_default();
-        raw.georef.rpc_present |= !xml_items.is_empty();
-        state.rpc = raw
-            .rpc_tag_doubles
-            .as_deref()
-            .and_then(|vals| crate::rpc::parse_rpc_tag_50844(vals, pixel_is_area))
-            .or_else(|| {
-                (!xml_items.is_empty()).then(|| {
-                    let refs: Vec<(&str, &str)> = xml_items
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.as_str()))
-                        .collect();
-                    crate::rpc::parse_rpc_gdal_metadata_items(&refs, pixel_is_area)
-                })?
-            })
-            .map(Box::new);
+        state.nodata = raw.nodata.take();
+        state.rpc = resolve_rpc(&raw, state.gdal_metadata_xml.as_deref());
     }
 
     let sample_type =
         resolve_sample_type(raw.bits_per_sample.as_deref(), raw.sample_format.as_deref())?;
 
     if !raw.predictor.is_supported_for(sample_type) {
-        return Err(TiffError::UnsupportedPredictorForSampleType {
-            predictor: raw.predictor.tiff_code(),
-            predictor_name: raw.predictor.name(),
-            sample_type: sample_type_label(sample_type),
-        });
+        return Err(Unsupported::PredictorForSampleType {
+            predictor: raw.predictor,
+            sample_type,
+        }
+        .into());
     }
 
-    // GDAL exposes <=8-bit 1-band unsigned integer TIFFs with Photometric=MinIsWhite
-    // (tag 262 = 0) and no explicit ColorMap as an inverted grayscale palette
-    // (0 = white, max = black). Restricting to <=8-bit keeps the palette <=256 entries
-    // (zero HashMap allocation per tile and bounded metadata size); Uint12/Uint16
-    // MinIsWhite TIFFs keep `color_map = None` (preserving raw numeric reads) so
-    // downstream renderers can invert grayscale values when displaying them.
-    if state.ifds.is_empty()
+    // GDAL exposes <=8-bit 1-band unsigned integer TIFFs with Photometric=MinIsWhite and no
+    // ColorMap as an inverted grayscale palette (0 = white, max = black). Limiting this to
+    // <=8 bits keeps the palette at <=256 entries; deeper MinIsWhite images keep raw values.
+    if is_full_res
         && raw.photometric == 0
         && raw.samples_per_pixel == 1
         && state.color_map.is_none()
@@ -1662,21 +1472,20 @@ fn finalize_single_ifd(
         || raw.width > i32::MAX as u32
         || raw.height > i32::MAX as u32
     {
-        return Err(TiffError::Corrupt(
+        return Err(TiffError::corrupt(
             "IFD has invalid width, height, or samples_per_pixel",
         ));
     }
 
-    // Ignore reduced-resolution IFDs that are not strictly smaller than IFD 0 or that
-    // disagree with IFD 0's band count or sample type, so a later IFD can never replace
-    // IFD 0 or mismatch the primary image's pixel layout.
+    // Ignore reduced-resolution IFDs that are not strictly smaller than the full-resolution
+    // image or that disagree with its band count or sample type.
     if let Some(main) = state.ifds.first() {
         let is_smaller = raw.width <= main.width
             && raw.height <= main.height
             && (raw.width < main.width || raw.height < main.height);
         if !is_smaller
-            || raw.samples_per_pixel != main.samples_per_pixel
-            || sample_type != main.sample_type
+            || raw.samples_per_pixel != main.layout.samples_per_pixel
+            || sample_type != main.layout.sample_type
         {
             return Ok(());
         }
@@ -1686,33 +1495,14 @@ fn finalize_single_ifd(
         PlanarConfig::Chunky => 1,
         PlanarConfig::Planar => raw.samples_per_pixel as u64,
     };
-    let ResolvedBlockTable {
-        tile_width,
-        tile_height,
-        tiles_across,
-        tiles_down,
-        is_stripped,
-        offsets: tile_offsets,
-        byte_counts: tile_byte_counts,
-    } = resolve_ifd_block_table(
-        RawBlockTables {
-            width: raw.width,
-            height: raw.height,
-            tile_width: raw.tile_width,
-            tile_height: raw.tile_height,
-            rows_per_strip: raw.rows_per_strip,
-            tile_offsets: raw.tile_offsets,
-            tile_byte_counts: raw.tile_byte_counts,
-            strip_offsets: raw.strip_offsets,
-            strip_byte_counts: raw.strip_byte_counts,
-        },
+    let table = resolve_ifd_block_table(
+        raw.take_block_tables(),
         planes,
         "truncated tile/strip offset or byte-count table",
-        "truncated tile/strip offset or byte-count table",
     )?
-    .ok_or(TiffError::NotTiled)?;
+    .ok_or(Unsupported::NotTiled)?;
     if raw.extra_samples.len() > raw.samples_per_pixel as usize {
-        return Err(TiffError::Corrupt("ExtraSamples exceeds SamplesPerPixel"));
+        return Err(TiffError::corrupt("ExtraSamples exceeds SamplesPerPixel"));
     }
     let compression = match (raw.compression, raw.lerc_additional) {
         (Compression::Lerc, 1) => Compression::LercDeflate,
@@ -1720,62 +1510,7 @@ fn finalize_single_ifd(
         (c, _) => c,
     };
     let ycbcr = if raw.photometric == 6 && compression != Compression::Jpeg {
-        // Per TIFF 6.0 Section 21, omitted YCbCrSubSampling defaults to [2, 2].
-        // Non-JPEG YCbCr decoding converts 1x1 subsampled 8-bit chunky >=3-band samples to RGB
-        // using tags 529 (YCbCrCoefficients) and 532 (ReferenceBlackWhite) (defaulting to
-        // ITU-R BT.601 full-range when omitted); reject unsupported subsampling, layout,
-        // compression, or malformed YCbCr tag values rather than silently serving wrong pixels.
-        let subsampling = raw.ycbcr_subsampling.unwrap_or([2, 2]);
-        let supported_compression = matches!(
-            compression,
-            Compression::None
-                | Compression::Deflate
-                | Compression::Lzw
-                | Compression::Zstd
-                | Compression::PackBits
-        );
-        if subsampling != [1, 1]
-            || !supported_compression
-            || sample_type != SampleType::Uint8
-            || raw.planar_config != PlanarConfig::Chunky
-            || raw.samples_per_pixel < 3
-            || raw.ycbcr_tags_invalid
-        {
-            return Err(TiffError::UnsupportedPhotometric {
-                code: raw.photometric,
-                name: photometric_name(raw.photometric),
-            });
-        }
-        if raw.ycbcr_coefficients.is_some() || raw.reference_black_white.is_some() {
-            let coeffs = raw
-                .ycbcr_coefficients
-                .unwrap_or(YCbCrParams::DEFAULT_COEFFICIENTS);
-            let rbw = raw
-                .reference_black_white
-                .unwrap_or(YCbCrParams::DEFAULT_REFERENCE_BLACK_WHITE);
-            let coeffs_ok = coeffs.iter().all(|&(_, den)| den > 0) && {
-                let lr = f64::from(coeffs[0].0) / f64::from(coeffs[0].1);
-                let lg = f64::from(coeffs[1].0) / f64::from(coeffs[1].1);
-                let lb = f64::from(coeffs[2].0) / f64::from(coeffs[2].1);
-                lr.is_finite() && lg.is_finite() && lb.is_finite() && lg > 0.0
-            };
-            let rbw_ok = rbw.iter().all(|&(_, den)| den > 0) && {
-                let v = |i: usize| f64::from(rbw[i].0) / f64::from(rbw[i].1);
-                (0..6).all(|i| v(i).is_finite()) && v(1) > v(0) && v(3) > v(2) && v(5) > v(4)
-            };
-            if !coeffs_ok || !rbw_ok {
-                return Err(TiffError::UnsupportedPhotometric {
-                    code: raw.photometric,
-                    name: photometric_name(raw.photometric),
-                });
-            }
-            Some(YCbCrParams {
-                coefficients: coeffs,
-                reference_black_white: rbw,
-            })
-        } else {
-            None
-        }
+        resolve_ycbcr(&raw, compression, sample_type)?
     } else {
         None
     };
@@ -1783,214 +1518,219 @@ fn finalize_single_ifd(
         if let Some(ref jt) = raw.jpeg_tables
             && jt.len() > MAX_JPEG_TABLES_BYTES
         {
-            return Err(TiffError::Corrupt("JPEGTables exceeds 64 KiB limit"));
+            return Err(TiffError::limit("max_jpeg_tables_bytes"));
         }
         raw.jpeg_tables
     } else {
         None
     };
-    let (pixel_to_crs, crs_to_pixel, gcp_poly) =
-        extract_ifd_georef(state, raw.georef, raw.width, raw.height)?;
-
-    let layout = BlockLayout {
-        tile_width,
-        tile_height,
-        sample_type,
-        samples_per_pixel: raw.samples_per_pixel,
-        planar_config: raw.planar_config,
-        compression,
-        predictor: raw.predictor,
-        byte_order,
-        photometric: raw.photometric,
-        extra_samples: raw.extra_samples.clone(),
-        jpeg_tables: jpeg_tables.clone(),
-        is_stripped,
-        ycbcr,
+    let transform = if is_full_res {
+        state.base_size = (raw.width, raw.height);
+        state.base_transform = full_res_transform(state, raw.georef)?;
+        state.base_transform.clone()
+    } else {
+        let (bw, bh) = state.base_size;
+        state
+            .base_transform
+            .as_ref()
+            .map(|base| {
+                base.scaled(
+                    f64::from(bw) / f64::from(raw.width),
+                    f64::from(bh) / f64::from(raw.height),
+                )
+                .ok_or(TiffError::corrupt("singular GeoTransform affine"))
+            })
+            .transpose()?
     };
-    let ifd = IfdMeta {
+
+    let ifd = Ifd {
+        offset: ifd_offset,
         width: raw.width,
         height: raw.height,
-        tile_width,
-        tile_height,
-        tiles_across,
-        tiles_down,
-        sample_type,
-        samples_per_pixel: raw.samples_per_pixel,
-        planar_config: raw.planar_config,
-        compression,
-        predictor: raw.predictor,
-        photometric: raw.photometric,
-        extra_samples: raw.extra_samples,
-        jpeg_tables,
-        mask_ifd: None,
-        is_stripped,
-        layout,
-        pixel_to_crs,
-        crs_to_pixel,
-        gcp_poly,
-        tile_offsets,
-        tile_byte_counts,
+        tiles_across: table.tiles_across,
+        tiles_down: table.tiles_down,
+        layout: BlockLayout {
+            block_width: table.block_width,
+            block_height: table.block_height,
+            chunking: table.chunking,
+            sample_type,
+            samples_per_pixel: raw.samples_per_pixel,
+            planar_config: raw.planar_config,
+            compression,
+            predictor: raw.predictor,
+            byte_order,
+            photometric: Photometric::from_code(raw.photometric),
+            extra_samples: raw.extra_samples.into_boxed_slice(),
+            jpeg_tables,
+            ycbcr,
+        },
+        tiles: table.tiles,
+        transform,
+        mask: None,
     };
-    state.charge_meta_bytes(ifd.retained_meta_bytes())?;
-    state.ifd_offsets.push(current_ifd_offset);
+    state.charge_meta_bytes(ifd.retained_bytes())?;
     state.ifds.push(ifd);
     Ok(())
 }
 
-/// Backing storage `finalize_cog_index` allocates per band: `scales`/`offsets` (f32),
-/// `scales_f64`/`offsets_f64`, an empty `band_metadata` Vec and an empty description String.
-const fn per_band_bytes(n_bands: usize) -> usize {
-    let per_band = 2 * core::mem::size_of::<f32>()
-        + 2 * core::mem::size_of::<f64>()
-        + core::mem::size_of::<Vec<(String, String)>>()
-        + core::mem::size_of::<String>();
-    n_bands.saturating_mul(per_band)
-}
-
-impl CogParseState {
-    /// Charge the per-band vectors `finalize_cog_index` is about to allocate. Shared by every
-    /// traversal so the budget is accounted identically. (The raw `GDAL_METADATA` text is not
-    /// retained by the index itself; callers that return a copy, like the GTG grid parser,
-    /// charge that copy separately.)
-    fn charge_index_finalization(&mut self) -> Result<(), TiffError> {
-        let n_bands = self
-            .ifds
-            .first()
-            .map_or(0, |i| usize::from(i.samples_per_pixel));
-        self.charge_meta_bytes(per_band_bytes(n_bands))
+/// Validate a non-JPEG YCbCr IFD and return its non-default conversion parameters.
+///
+/// Per TIFF 6.0 §21 an omitted `YCbCrSubSampling` means `[2, 2]`. Only 1x1-subsampled 8-bit
+/// chunky >=3-band samples with a byte-oriented codec are modelled; anything else, or malformed
+/// coefficient / reference tags, is rejected rather than served as wrong pixels.
+fn resolve_ycbcr(
+    raw: &RawIfdTags,
+    compression: Compression,
+    sample_type: SampleType,
+) -> Result<Option<YCbCrParams>, TiffError> {
+    let subsampling = raw.ycbcr_subsampling.unwrap_or([2, 2]);
+    let supported_compression = matches!(
+        compression,
+        Compression::None
+            | Compression::Deflate
+            | Compression::Lzw
+            | Compression::Zstd
+            | Compression::PackBits
+    );
+    if subsampling != [1, 1]
+        || !supported_compression
+        || sample_type != SampleType::Uint8
+        || raw.planar_config != PlanarConfig::Chunky
+        || raw.samples_per_pixel < 3
+        || raw.ycbcr_tags_invalid
+    {
+        return Err(Unsupported::YCbCr.into());
     }
+    if raw.ycbcr_coefficients.is_none() && raw.reference_black_white.is_none() {
+        return Ok(None);
+    }
+    let coeffs = raw
+        .ycbcr_coefficients
+        .unwrap_or(YCbCrParams::DEFAULT_COEFFICIENTS);
+    let rbw = raw
+        .reference_black_white
+        .unwrap_or(YCbCrParams::DEFAULT_REFERENCE_BLACK_WHITE);
+    let coeffs_ok = coeffs.iter().all(|&(_, den)| den > 0) && {
+        let lr = f64::from(coeffs[0].0) / f64::from(coeffs[0].1);
+        let lg = f64::from(coeffs[1].0) / f64::from(coeffs[1].1);
+        let lb = f64::from(coeffs[2].0) / f64::from(coeffs[2].1);
+        lr.is_finite() && lg.is_finite() && lb.is_finite() && lg > 0.0
+    };
+    let rbw_ok = rbw.iter().all(|&(_, den)| den > 0) && {
+        let v = |i: usize| f64::from(rbw[i].0) / f64::from(rbw[i].1);
+        (0..6).all(|i| v(i).is_finite()) && v(1) > v(0) && v(3) > v(2) && v(5) > v(4)
+    };
+    if !coeffs_ok || !rbw_ok {
+        return Err(Unsupported::YCbCr.into());
+    }
+    Ok(Some(YCbCrParams {
+        coefficients: coeffs,
+        reference_black_white: rbw,
+    }))
 }
 
 fn finalize_cog_index(
     byte_order: ByteOrder,
-    is_bigtiff: bool,
+    variant: TiffVariant,
     state: CogParseState,
 ) -> Result<CogIndex, TiffError> {
-    if state.ifds.is_empty() {
-        return Err(TiffError::Corrupt("no valid float32 image IFDs found"));
-    }
+    let mut levels = state.ifds.into_iter();
+    let Some(mut full_res) = levels.next() else {
+        return Err(TiffError::corrupt("no image IFDs found"));
+    };
+    // Overviews finest to coarsest. Each overview's resolution is the full-resolution one
+    // scaled by `full_width / width`, so ordering by width is ordering by resolution (and needs
+    // no transform). The sort is stable, so equal widths keep file order.
+    let mut overviews: Vec<Ifd> = levels.collect();
+    overviews.sort_by_key(|ifd| core::cmp::Reverse(ifd.width));
 
-    // Sort overview IFDs from highest resolution (smallest pixel size) to coarsest,
-    // keeping IFD 0 pinned as the full-resolution base image and `ifd_offsets` 1:1 aligned.
-    let mut paired: Vec<(IfdMeta, u64)> = state.ifds.into_iter().zip(state.ifd_offsets).collect();
-    if paired.len() > 1 {
-        paired[1..].sort_by(|(a, _), (b, _)| {
-            let ra = a.pixel_resolution().0;
-            let rb = b.pixel_resolution().0;
-            ra.partial_cmp(&rb).unwrap_or(core::cmp::Ordering::Equal)
-        });
-    }
-    let (mut ifds, ifd_offsets): (Vec<IfdMeta>, Vec<u64>) = paired.into_iter().unzip();
-    // The main IFD is the pinned full-resolution image IFD (`ifds[0]`), which is not
-    // necessarily the first IFD in the file when IFD 0 is a transparency mask.
-    let main_ifd_offset = ifd_offsets[0];
-
-    // Attach internal transparency mask IFDs to matching image IFDs by (width, height)
+    // Attach each mask to the first unmasked image of the same size, finest first.
     for m in state.mask_ifds {
-        if let Some(target) = ifds
-            .iter_mut()
-            .find(|i| i.width == m.width && i.height == m.height && i.mask_ifd.is_none())
+        if let Some(target) = core::iter::once(&mut full_res)
+            .chain(overviews.iter_mut())
+            .find(|i| i.width == m.width && i.height == m.height && i.mask.is_none())
         {
-            target.mask_ifd = Some(Box::new(m));
+            target.mask = Some(Box::new(m));
         }
     }
 
-    let n_bands = ifds[0].samples_per_pixel as usize;
-    let mut scales_f64 = vec![1.0f64; n_bands];
-    let mut offsets_f64 = vec![0.0f64; n_bands];
+    let n_bands = usize::from(full_res.layout.samples_per_pixel);
+    let mut scales = vec![1.0f64; n_bands];
+    let mut offsets = vec![0.0f64; n_bands];
     let mut band_metadata: Vec<Vec<(String, String)>> = vec![Vec::new(); n_bands];
     let mut band_descriptions: Vec<String> = vec![String::new(); n_bands];
     if let Some(xml) = &state.gdal_metadata_xml {
         parse_gdal_metadata(
             xml,
-            &mut scales_f64,
-            &mut offsets_f64,
+            &mut scales,
+            &mut offsets,
             &mut band_metadata,
             &mut band_descriptions,
         );
     }
-    let scales: Vec<f32> = scales_f64.iter().map(|&v| v as f32).collect();
-    let offsets: Vec<f32> = offsets_f64.iter().map(|&v| v as f32).collect();
-
-    let (nodata_f64, nodata_i64, nodata_u64, nodata_raw) = match state.nodata {
-        ParsedNodata::Absent => (None, None, None, None),
-        ParsedNodata::Integer(v) => (
-            Some(v as f64),
-            i64::try_from(v).ok(),
-            u64::try_from(v).ok(),
-            None,
-        ),
-        ParsedNodata::Float(v) => (Some(v), None, None, None),
-        ParsedNodata::NegativeZero => (Some(-0.0), Some(0), None, None),
-        ParsedNodata::Raw(s) => (None, None, None, Some(s)),
-    };
+    let bands = scales
+        .into_iter()
+        .zip(offsets)
+        .zip(band_metadata.into_iter().zip(band_descriptions))
+        .map(|((scale, offset), (metadata, description))| BandInfo {
+            scale,
+            offset,
+            description,
+            metadata,
+        })
+        .collect();
 
     Ok(CogIndex {
         byte_order,
-        is_bigtiff,
+        variant,
+        full_res,
+        overviews: overviews.into_boxed_slice(),
         georef: state.georef,
         rpc: state.rpc,
-        main_ifd_offset,
-        ifd_offsets,
-        nodata: nodata_f64.map(|v| v as f32),
-        nodata_f64,
-        nodata_i64,
-        nodata_u64,
-        nodata_raw,
-        scales,
-        offsets,
-        scales_f64,
-        offsets_f64,
-        band_metadata,
-        band_descriptions,
-        color_map: state.color_map,
         geo_keys: state.geo_keys,
-        ifds: ifds.into(),
+        nodata: state.nodata,
+        bands,
+        color_map: state.color_map.map(Vec::into_boxed_slice),
     })
 }
 
-fn parse_cog_inner(
+/// Walk the IFD chain. `Ok(Err(ranges))`: bytes to fetch before the index can be built (only
+/// for sparse backings).
+fn parse_inner(
     backing: Backing<'_>,
-    collect_missing: bool,
-) -> Result<SparseParseResult, TiffError> {
-    let TiffHeader {
-        reader,
-        is_bigtiff,
-        first_ifd,
-    } = match parse_tiff_header(backing) {
+    limits: &ParseLimits,
+) -> Result<Result<CogIndex, Vec<ByteRange>>, TiffError> {
+    let header = match parse_tiff_header(backing) {
         Ok(h) => h,
-        Err(TiffError::NeedRange { offset, end }) if collect_missing => {
-            return Ok(SparseParseResult::NeedsRanges(vec![(offset, end)]));
-        }
-        Err(e) => return Err(e),
+        Err(Fault::Missing(range)) => return Ok(Err(vec![range])),
+        Err(Fault::Error(e)) => return Err(e),
     };
+    let is_bigtiff = header.is_bigtiff();
+    let reader = header.reader;
 
-    let mut state = CogParseState::new();
+    let mut state = CogParseState::new(limits);
     // Guard against cyclic IFD chains and runaway IFD counts.
     let mut visited_ifds: Vec<u64> = Vec::with_capacity(16);
-    let mut next_ifd = first_ifd;
-    let mut missing: Option<Vec<(u64, u64)>> = collect_missing.then(Vec::new);
+    let mut next_ifd = header.first_ifd;
+    let mut missing: Vec<ByteRange> = Vec::new();
     let mut is_first_image_ifd = true;
 
     while next_ifd != 0 {
         if visited_ifds.contains(&next_ifd) {
-            return Err(TiffError::Corrupt("cyclic IFD chain"));
+            return Err(TiffError::corrupt("cyclic IFD chain"));
         }
-        if visited_ifds.len() >= 64 {
-            return Err(TiffError::Corrupt("IFD chain exceeds 64 entries"));
+        if visited_ifds.len() >= limits.max_ifds {
+            return Err(TiffError::limit("max_ifds"));
         }
         visited_ifds.push(next_ifd);
-        let current_ifd_offset = next_ifd;
-        let (entries, following) = match parse_ifd_entries(&reader, next_ifd, is_bigtiff) {
+        let ifd_offset = next_ifd;
+        let (entries, following) = match parse_ifd_entries(&reader, ifd_offset, is_bigtiff) {
             Ok(pair) => pair,
-            Err(TiffError::NeedRange { offset, end }) => {
-                if let Some(ref mut m) = missing {
-                    m.push((offset, end));
-                    break;
-                }
-                return Err(TiffError::NeedRange { offset, end });
+            Err(Fault::Missing(range)) => {
+                missing.push(range);
+                break;
             }
-            Err(e) => return Err(e),
+            Err(Fault::Error(e)) => return Err(e.in_ifd(None, ifd_offset)),
         };
         next_ifd = following;
 
@@ -1999,43 +1739,31 @@ fn parse_cog_inner(
             &entries,
             &mut state,
             is_first_image_ifd,
-            missing.as_mut(),
+            ifd_offset,
+            &mut missing,
         )?;
         let is_mask = (raw.subfile_type & 4) != 0;
-        if missing.as_ref().is_none_or(Vec::is_empty) {
-            finalize_single_ifd(reader.bo, current_ifd_offset, raw, &mut state)?;
+        // Out-of-line values that are not resident leave defaults behind: only judge an IFD
+        // once nothing is outstanding.
+        if missing.is_empty() {
+            finalize_single_ifd(reader.bo, ifd_offset, raw, &mut state)
+                .map_err(|e| e.in_ifd(None, ifd_offset))?;
         }
         if !is_mask {
             is_first_image_ifd = false;
         }
     }
 
-    if let Some(mut m) = missing
-        && !m.is_empty()
-    {
-        m.sort_unstable();
-        m.dedup();
-        return Ok(SparseParseResult::NeedsRanges(m));
+    if !missing.is_empty() {
+        return Ok(Err(missing));
     }
-
     if !state.ifds.is_empty() {
         state.charge_index_finalization()?;
     }
-    Ok(SparseParseResult::Complete(Box::new(finalize_cog_index(
-        reader.bo, is_bigtiff, state,
-    )?)))
+    finalize_cog_index(reader.bo, header.variant, state).map(Ok)
 }
 
-fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
-    match parse_cog_inner(backing, false)? {
-        SparseParseResult::Complete(idx) => Ok(*idx),
-        SparseParseResult::NeedsRanges(_) => {
-            unreachable!("collect_missing=false never returns NeedsRanges")
-        }
-    }
-}
-
-pub mod gtg;
+pub(crate) mod gtg;
 
 #[cfg(test)]
 mod tests;

@@ -1,4 +1,6 @@
 use super::*;
+use crate::error::TiffError;
+use crate::geo::Rpc;
 #[allow(unused_imports)]
 use crate::prelude::*;
 
@@ -58,25 +60,37 @@ fn parses_tag_50844_and_rejects_zero_scale() {
     v.extend_from_slice(&rpc.samp_den_coeff);
     assert_eq!(v.len(), 92);
 
-    let parsed = parse_rpc_tag_50844(&v, false).expect("valid 92 doubles");
+    let parsed = parse_rpc_tag_50844(&v, false).expect("92 doubles");
     assert_eq!(parsed, rpc);
-    let (rx, ry) = rpc_nominal_deg_per_px(&parsed).unwrap();
+    let valid = Rpc::new(parsed).expect("valid RPC");
+    let (rx, ry) = valid.deg_per_px();
     assert!((rx - 1e-4).abs() < 1e-12);
     assert!((ry - 1e-4).abs() < 1e-12);
+    assert_eq!(valid.coeffs(), &rpc);
+    assert!(valid.tangent_affine().invert().is_some());
+    assert_eq!(parse_rpc_tag_50844(&v[..91], false), None);
 
+    let rejected = |vals: &[f64]| {
+        let coeffs = parse_rpc_tag_50844(vals, false).expect("92 doubles");
+        Rpc::new(coeffs) == Err(TiffError::InvalidRpc)
+    };
     // Zero-filled 92-double array (like sweep40_mm1) must be rejected cleanly
-    let zeros = vec![0.0; 92];
-    assert!(parse_rpc_tag_50844(&zeros, false).is_none());
+    assert!(rejected(&[0.0; 92]));
 
     // Zero height_scale must be rejected
     let mut bad_h = v.clone();
     bad_h[11] = 0.0;
-    assert!(parse_rpc_tag_50844(&bad_h, false).is_none());
+    assert!(rejected(&bad_h));
 
     // NaN coefficient must be rejected
     let mut bad_nan = v.clone();
     bad_nan[12] = f64::NAN;
-    assert!(parse_rpc_tag_50844(&bad_nan, false).is_none());
+    assert!(rejected(&bad_nan));
+
+    // A singular tangent (no sample derivative) must be rejected
+    let mut singular = v.clone();
+    singular[52 + 1] = 0.0;
+    assert!(rejected(&singular));
 }
 
 #[test]

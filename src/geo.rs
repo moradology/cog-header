@@ -1,10 +1,12 @@
-//! Geospatial leaf types: [`Affine2D`], GeoTIFF [`GeoKeys`], GCP polynomial fits
-//! ([`GcpPoly`], [`GcpFit`], [`fit_gcps`]), and RPC00B [`RpcCoeffs`].
+//! Geospatial leaf types: [`Affine2D`], [`PixelTransform`], GeoTIFF [`GeoKeys`], GCP polynomial
+//! fits ([`GcpPoly`], [`GcpFit`], [`fit_gcps`]), and RPC00B ([`RpcCoeffs`], [`Rpc`]).
 //!
 //! Self-contained and dependency-free; no projection math beyond affine/polynomial warps.
 
 #[allow(unused_imports)]
 use crate::prelude::*;
+
+use crate::error::TiffError;
 
 /// 2D affine transform mapping `(col, row)` -> `(x, y)` in source CRS:
 /// `x = a * col + b * row + c`
@@ -170,8 +172,11 @@ impl Affine2D {
     }
 }
 
-/// Decoded GeoTIFF GeoKey directory (tags 34735 / 34736 / 34737). Field names follow the GeoKey names; `None` means absent.
+/// Decoded GeoTIFF GeoKey directory (tags 34735 / 34736 / 34737). Field names follow the GeoKey
+/// names; `None` means absent. `#[non_exhaustive]` so more keys can be decoded later: start from
+/// [`GeoKeys::default`] and assign fields to build one.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct GeoKeys {
     /// GTModelTypeGeoKey (1024): 1 projected, 2 geographic, 3 geocentric.
     pub model_type: Option<u16>,
@@ -257,53 +262,75 @@ pub struct GeoKeys {
 /// `Affine2D` with zero runtime polynomial overhead.
 const AFFINE_RESIDUAL_THRESHOLD_PX: f64 = 0.05;
 
-/// Normalized 2D polynomial warp (order 1, 2, or 3) fitted to Ground Control Points (GCPs).
+/// Order of a nonlinear [`GcpPoly`] warp (order-1 fits are represented as exact affines).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PolyOrder {
+    /// Second order: 6 terms, needs at least 6 GCPs.
+    Quadratic,
+    /// Third order: 10 terms, needs at least 10 GCPs.
+    Cubic,
+}
+
+impl PolyOrder {
+    #[inline(always)]
+    const fn degree(self) -> u8 {
+        match self {
+            Self::Quadratic => 2,
+            Self::Cubic => 3,
+        }
+    }
+}
+
+/// Normalized 2D polynomial warp (order 2 or 3) fitted to ground control points, with a
+/// separately fitted inverse that [`Self::to_pixel`] refines by Newton iteration.
 ///
 /// Monomial basis (up to 10 terms for order 3):
 /// `1, u, v, u^2, u*v, v^2, u^3, u^2*v, u*v^2, v^3`
 #[derive(Debug, Clone, PartialEq)]
 pub struct GcpPoly {
-    /// Polynomial order (1, 2, or 3).
-    pub order: u8,
-    // Forward: pixel (col, row) -> CRS (x, y)
-    /// Forward fit: mean of pixel column used for normalization.
-    pub u_mean: f64,
-    /// Forward fit: scale of pixel column used for normalization.
-    pub u_scale: f64,
-    /// Forward fit: mean of pixel row used for normalization.
-    pub v_mean: f64,
-    /// Forward fit: scale of pixel row used for normalization.
-    pub v_scale: f64,
-    /// Forward coefficients producing CRS `x`.
-    pub fwd_x: [f64; 10],
-    /// Forward coefficients producing CRS `y`.
-    pub fwd_y: [f64; 10],
-    // Inverse: CRS (x, y) -> pixel (col, row)
-    /// Inverse fit: mean of CRS `x` used for normalization.
-    pub x_mean: f64,
-    /// Inverse fit: scale of CRS `x` used for normalization.
-    pub x_scale: f64,
-    /// Inverse fit: mean of CRS `y` used for normalization.
-    pub y_mean: f64,
-    /// Inverse fit: scale of CRS `y` used for normalization.
-    pub y_scale: f64,
-    /// Inverse coefficients producing pixel column.
-    pub inv_c: [f64; 10],
-    /// Inverse coefficients producing pixel row.
-    pub inv_r: [f64; 10],
+    order: PolyOrder,
+    // Forward: pixel (col, row) -> CRS (x, y), on normalized (u, v).
+    u_mean: f64,
+    u_scale: f64,
+    v_mean: f64,
+    v_scale: f64,
+    fwd_x: [f64; 10],
+    fwd_y: [f64; 10],
+    // Inverse: CRS (x, y) -> pixel (col, row), on normalized (x, y).
+    x_mean: f64,
+    x_scale: f64,
+    y_mean: f64,
+    y_scale: f64,
+    inv_c: [f64; 10],
+    inv_r: [f64; 10],
 }
 
-/// Result of fitting GCPs from TIFF `ModelTiepointTag` (33922) or equivalent 6-tuples.
-#[derive(Debug, Clone)]
+/// Result of [`fit_gcps`].
+#[derive(Debug, Clone, PartialEq)]
 pub struct GcpFit {
-    /// Best-fit order-1 affine (exact when `poly.is_none()`, approximate for resolution/overview
-    /// selection when `poly.is_some()`).
-    pub affine: Affine2D,
-    /// `None` when the affine residual is `< 0.05 px` (zero overhead on hot loops);
-    /// `Some(GcpPoly)` when an order-2 or order-3 polynomial warp is needed.
-    pub poly: Option<GcpPoly>,
+    transform: PixelTransform,
+    residual_px: f64,
+}
+
+impl GcpFit {
+    /// The fitted transform: an exact affine when the affine residual is below 0.05 px (or
+    /// there are too few GCPs for a polynomial), otherwise affine plus a [`GcpPoly`] warp.
+    #[inline]
+    pub fn transform(&self) -> &PixelTransform {
+        &self.transform
+    }
+
+    /// Consume the fit, keeping the transform.
+    #[inline]
+    pub fn into_transform(self) -> PixelTransform {
+        self.transform
+    }
+
     /// Maximum pixel residual `hypot(pred_col - col, pred_row - row)` across all GCPs.
-    pub residual_px: f64,
+    #[inline]
+    pub fn residual_px(&self) -> f64 {
+        self.residual_px
+    }
 }
 
 #[inline(always)]
@@ -362,25 +389,34 @@ fn gradient(c: &[f64; 10], u: f64, v: f64, order: u8) -> (f64, f64) {
 }
 
 impl GcpPoly {
+    /// Polynomial order.
+    #[inline]
+    pub fn order(&self) -> PolyOrder {
+        self.order
+    }
+
     /// Evaluate forward: pixel `(col, row)` -> CRS `(x, y)`.
-    #[inline(always)]
-    pub fn pixel_to_crs(&self, col: f64, row: f64) -> (f64, f64) {
+    #[inline]
+    pub fn to_crs(&self, col: f64, row: f64) -> (f64, f64) {
+        let order = self.order.degree();
         let u = (col - self.u_mean) / self.u_scale;
         let v = (row - self.v_mean) / self.v_scale;
-        let b = eval_basis(u, v, self.order);
-        let n = term_count(self.order);
+        let b = eval_basis(u, v, order);
+        let n = term_count(order);
         (dot_terms(&self.fwd_x, &b, n), dot_terms(&self.fwd_y, &b, n))
     }
 
-    /// Refine the reverse fit against the forward map, keeping the best estimate if the
-    /// local Jacobian is singular or a Newton step fails to reduce the residual.
-    pub fn crs_to_pixel(&self, x: f64, y: f64) -> (f64, f64) {
+    /// CRS `(x, y)` -> pixel `(col, row)`: the inverse fit refined by Newton iteration against
+    /// [`Self::to_crs`], keeping the best estimate if the local Jacobian is singular or a step
+    /// fails to reduce the residual.
+    pub fn to_pixel(&self, x: f64, y: f64) -> (f64, f64) {
+        let order = self.order.degree();
         let xn = (x - self.x_mean) / self.x_scale;
         let yn = (y - self.y_mean) / self.y_scale;
-        let b = eval_basis(xn, yn, self.order);
-        let n = term_count(self.order);
+        let b = eval_basis(xn, yn, order);
+        let n = term_count(order);
         let mut pixel = (dot_terms(&self.inv_c, &b, n), dot_terms(&self.inv_r, &b, n));
-        let mut projected = self.pixel_to_crs(pixel.0, pixel.1);
+        let mut projected = self.to_crs(pixel.0, pixel.1);
         for _ in 0..10 {
             let (dx, dy) = (x - projected.0, y - projected.1);
             if dx == 0.0 && dy == 0.0 {
@@ -388,15 +424,15 @@ impl GcpPoly {
             }
             let u = (pixel.0 - self.u_mean) / self.u_scale;
             let v = (pixel.1 - self.v_mean) / self.v_scale;
-            let (xu, xv) = gradient(&self.fwd_x, u, v, self.order);
-            let (yu, yv) = gradient(&self.fwd_y, u, v, self.order);
+            let (xu, xv) = gradient(&self.fwd_x, u, v, order);
+            let (yu, yv) = gradient(&self.fwd_y, u, v, order);
             let det = xu * yv - xv * yu;
             if det == 0.0 || !det.is_finite() {
                 break;
             }
             let col = pixel.0 + (yv * dx - xv * dy) / det * self.u_scale;
             let row = pixel.1 + (xu * dy - yu * dx) / det * self.v_scale;
-            let next = self.pixel_to_crs(col, row);
+            let next = self.to_crs(col, row);
             if crate::math::hypot(x - next.0, y - next.1) < crate::math::hypot(dx, dy) {
                 pixel = (col, row);
                 projected = next;
@@ -409,7 +445,7 @@ impl GcpPoly {
 
     /// Scale this polynomial from full-resolution pixel coordinates to an overview IFD where
     /// `col_full = col_ov * scale_x` and `row_full = row_ov * scale_y`.
-    pub fn scaled_for_overview(&self, scale_x: f64, scale_y: f64) -> Self {
+    pub(crate) fn scaled_for_overview(&self, scale_x: f64, scale_y: f64) -> Self {
         let mut out = self.clone();
         out.u_mean /= scale_x;
         out.u_scale /= scale_x;
@@ -564,6 +600,14 @@ pub fn fit_gcps(tiepoints: &[f64], pixel_is_point: bool) -> Option<GcpFit> {
     let f = fy[0] - d * u_mean - e * v_mean;
     let affine = Affine2D { a, b, c, d, e, f };
     let inv_affine = affine.invert()?;
+    let fit = |poly: Option<GcpPoly>, residual_px: f64| GcpFit {
+        transform: PixelTransform {
+            affine,
+            inverse: inv_affine,
+            poly: poly.map(Box::new),
+        },
+        residual_px,
+    };
 
     let mut affine_max_err = 0.0f64;
     for &(col, row, x, y) in &fwd_pts {
@@ -572,18 +616,18 @@ pub fn fit_gcps(tiepoints: &[f64], pixel_is_point: bool) -> Option<GcpFit> {
     }
 
     if affine_max_err < AFFINE_RESIDUAL_THRESHOLD_PX || n_gcps < 6 {
-        return Some(GcpFit {
-            affine,
-            poly: None,
-            residual_px: affine_max_err,
-        });
+        return Some(fit(None, affine_max_err));
     }
 
-    let max_order = if n_gcps >= 10 { 3u8 } else { 2u8 };
-    for order in (2..=max_order).rev() {
+    let orders: &[PolyOrder] = if n_gcps >= 10 {
+        &[PolyOrder::Cubic, PolyOrder::Quadratic]
+    } else {
+        &[PolyOrder::Quadratic]
+    };
+    for &order in orders {
         if let (Some((um, us, vm, vs, fwd_x, fwd_y)), Some((xm, xs, ym, ys, inv_c, inv_r))) = (
-            fit_poly_pair(&fwd_pts, order),
-            fit_poly_pair(&inv_pts, order),
+            fit_poly_pair(&fwd_pts, order.degree()),
+            fit_poly_pair(&inv_pts, order.degree()),
         ) {
             let poly = GcpPoly {
                 order,
@@ -602,29 +646,101 @@ pub fn fit_gcps(tiepoints: &[f64], pixel_is_point: bool) -> Option<GcpFit> {
             };
             let mut poly_max_err = 0.0f64;
             for &(col, row, x, y) in &fwd_pts {
-                let (pc, pr) = poly.crs_to_pixel(x, y);
+                let (pc, pr) = poly.to_pixel(x, y);
                 poly_max_err = poly_max_err.max(crate::math::hypot(pc - col, pr - row));
             }
             if poly_max_err < affine_max_err {
-                return Some(GcpFit {
-                    affine,
-                    poly: Some(poly),
-                    residual_px: poly_max_err,
-                });
+                return Some(fit(Some(poly), poly_max_err));
             }
         }
     }
 
-    Some(GcpFit {
-        affine,
-        poly: None,
-        residual_px: affine_max_err,
-    })
+    Some(fit(None, affine_max_err))
+}
+
+/// Pixel `(col, row)` ↔ CRS `(x, y)` mapping of one IFD: an invertible affine (forward and
+/// inverse built together, so they cannot disagree) plus an optional nonlinear GCP warp.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PixelTransform {
+    affine: Affine2D,
+    inverse: Affine2D,
+    poly: Option<Box<GcpPoly>>,
+}
+
+impl PixelTransform {
+    /// Wrap an affine, or `None` when it is singular or non-finite.
+    pub fn from_affine(affine: Affine2D) -> Option<Self> {
+        let inverse = affine.invert()?;
+        Some(Self {
+            affine,
+            inverse,
+            poly: None,
+        })
+    }
+
+    /// The affine part. Exact unless [`Self::gcp_poly`] is `Some`, in which case it is the
+    /// best-fit order-1 approximation (fine for resolution and overview selection).
+    #[inline]
+    pub fn affine(&self) -> Affine2D {
+        self.affine
+    }
+
+    /// Nonlinear GCP warp used by [`Self::to_crs`] / [`Self::to_pixel`], if any.
+    #[inline]
+    pub fn gcp_poly(&self) -> Option<&GcpPoly> {
+        self.poly.as_deref()
+    }
+
+    /// Pixel `(col, row)` -> CRS `(x, y)`.
+    #[inline]
+    pub fn to_crs(&self, col: f64, row: f64) -> (f64, f64) {
+        match self.poly.as_deref() {
+            Some(poly) => poly.to_crs(col, row),
+            None => self.affine.forward(col, row),
+        }
+    }
+
+    /// CRS `(x, y)` -> pixel `(col, row)`.
+    #[inline]
+    pub fn to_pixel(&self, x: f64, y: f64) -> (f64, f64) {
+        match self.poly.as_deref() {
+            Some(poly) => poly.to_pixel(x, y),
+            None => self.inverse.forward(x, y),
+        }
+    }
+
+    /// Pixel size magnitude in CRS units, `(hypot(a, d), hypot(b, e))` of the affine.
+    #[inline]
+    pub fn resolution(&self) -> (f64, f64) {
+        (
+            crate::math::hypot(self.affine.a, self.affine.d),
+            crate::math::hypot(self.affine.b, self.affine.e),
+        )
+    }
+
+    /// This transform for an overview where `col_full = col_ov * scale_x` (likewise rows);
+    /// `None` if the scaled affine is singular.
+    pub(crate) fn scaled(&self, scale_x: f64, scale_y: f64) -> Option<Self> {
+        let a = &self.affine;
+        let mut out = Self::from_affine(Affine2D {
+            a: a.a * scale_x,
+            b: a.b * scale_y,
+            c: a.c,
+            d: a.d * scale_x,
+            e: a.e * scale_y,
+            f: a.f,
+        })?;
+        out.poly = self
+            .poly
+            .as_deref()
+            .map(|p| Box::new(p.scaled_for_overview(scale_x, scale_y)));
+        Some(out)
+    }
 }
 
 /// RPC00B rational polynomial camera model coefficients (GeoTIFF Tag 50844 / GDAL `RPC` domain / `.RPB`).
 ///
-/// Maps WGS84 geodetic coordinates `(lon_deg, lat_deg, height_m)` (EPSG:4979) to IFD-0
+/// Plain, unvalidated data; [`Rpc::new`] validates it. Maps WGS84 geodetic coordinates `(lon_deg, lat_deg, height_m)` (EPSG:4979) to IFD-0
 /// image coordinates `(samp, line)` where `(0.0, 0.0)` is the center of the top-left pixel
 /// `(0, 0)` unless `pixel_is_area` is `true` (GDAL `RPC_PIXEL_IS_AREA=YES`).
 #[derive(Debug, Clone, PartialEq)]
@@ -666,9 +782,9 @@ pub struct RpcCoeffs {
 }
 
 impl RpcCoeffs {
-    /// Validate that all coefficients and offsets are finite, all five scales are non-zero,
-    /// neither denominator polynomial is identically zero, and the nominal tangent affine is invertible.
-    pub fn is_valid(&self) -> bool {
+    /// All coefficients and offsets finite, all five scales non-zero, neither denominator
+    /// polynomial identically zero, and the nominal tangent affine invertible.
+    fn is_valid(&self) -> bool {
         let scalars = [
             self.err_bias,
             self.err_rand,
@@ -709,9 +825,9 @@ impl RpcCoeffs {
         self.nominal_tangent_affine().is_some()
     }
 
-    /// Compute a 1st-order tangent [`Affine2D`] mapping IFD-0 pixel-corner `(col, row)` -> `(lon, lat)`
-    /// around `(LONG_OFF, LAT_OFF, HEIGHT_OFF)` for overview GSD estimation.
-    pub fn nominal_tangent_affine(&self) -> Option<Affine2D> {
+    /// 1st-order tangent [`Affine2D`] mapping IFD-0 pixel-corner `(col, row)` -> `(lon, lat)`
+    /// around `(LONG_OFF, LAT_OFF, HEIGHT_OFF)`.
+    fn nominal_tangent_affine(&self) -> Option<Affine2D> {
         let dl0 = self.line_den_coeff[0];
         let ds0 = self.samp_den_coeff[0];
         if !dl0.is_finite() || !ds0.is_finite() || dl0.abs() < 1e-12 || ds0.abs() < 1e-12 {
@@ -754,13 +870,58 @@ impl RpcCoeffs {
             None
         }
     }
+}
 
-    /// Nominal full-resolution ground sample distance `(rx_deg, ry_deg)` in degrees/pixel.
-    pub fn nominal_deg_per_px(&self) -> Option<(f64, f64)> {
-        let aff = self.nominal_tangent_affine()?;
-        Some((
+/// Validated RPC00B camera model: the only form a [`crate::CogIndex`] accepts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rpc {
+    coeffs: RpcCoeffs,
+    tangent: Affine2D,
+}
+
+impl Rpc {
+    /// Validate `coeffs`.
+    ///
+    /// # Errors
+    ///
+    /// [`TiffError::InvalidRpc`] when a value is non-finite, a scale is zero, a denominator
+    /// polynomial is identically zero, or the tangent affine at the model origin is singular.
+    pub fn new(coeffs: RpcCoeffs) -> Result<Self, TiffError> {
+        if !coeffs.is_valid() {
+            return Err(TiffError::InvalidRpc);
+        }
+        let tangent = coeffs
+            .nominal_tangent_affine()
+            .ok_or(TiffError::InvalidRpc)?;
+        Ok(Self { coeffs, tangent })
+    }
+
+    /// The validated coefficients.
+    #[inline]
+    pub fn coeffs(&self) -> &RpcCoeffs {
+        &self.coeffs
+    }
+
+    /// Consume, returning the coefficients.
+    #[inline]
+    pub fn into_coeffs(self) -> RpcCoeffs {
+        self.coeffs
+    }
+
+    /// Invertible 1st-order tangent affine mapping full-resolution pixel-corner `(col, row)` to
+    /// `(lon, lat)` degrees around the model origin; an approximation for resolution and
+    /// overview selection, not for orthorectification.
+    #[inline]
+    pub fn tangent_affine(&self) -> Affine2D {
+        self.tangent
+    }
+
+    /// Nominal full-resolution ground sample distance `(rx, ry)` in degrees per pixel.
+    pub fn deg_per_px(&self) -> (f64, f64) {
+        let aff = self.tangent;
+        (
             crate::math::hypot(aff.a, aff.d),
             crate::math::hypot(aff.b, aff.e),
-        ))
+        )
     }
 }

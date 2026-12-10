@@ -1,4 +1,8 @@
 use super::*;
+use crate::error::{ErrorKind, Unsupported};
+use crate::fixture::{CogIndexBuilder, IfdBuilder};
+use crate::geo::GeoKeys;
+use crate::index::CogIndex;
 #[allow(unused_imports)]
 use crate::prelude::*;
 
@@ -7,8 +11,8 @@ fn sample_ifd(
     samples_per_pixel: u16,
     tile_offsets: Vec<u64>,
     tile_byte_counts: Vec<u32>,
-) -> IfdMeta {
-    crate::fixture::IfdMetaBuilder::new(512, 512)
+) -> Ifd {
+    IfdBuilder::new(512, 512)
         .tile_size(256, 256)
         .sample_type(SampleType::Float32)
         .bands(samples_per_pixel)
@@ -19,88 +23,79 @@ fn sample_ifd(
         .build()
 }
 
-fn index_with_geo_keys(geo_keys: GeoKeys) -> CogIndex {
-    crate::fixture::CogIndexBuilder::from_ifds(Vec::new())
-        .geo_keys(geo_keys)
+fn index_with_geo_keys(f: impl FnOnce(&mut GeoKeys)) -> CogIndex {
+    let mut gk = GeoKeys::default();
+    f(&mut gk);
+    CogIndexBuilder::new(sample_ifd(PlanarConfig::Chunky, 1, vec![0; 4], vec![1; 4]))
+        .geo_keys(gk)
         .build()
+}
+
+fn data(start: u64, len: u64) -> TileLocation {
+    TileLocation::Data(ByteRange::from_offset_len(start, len).unwrap())
 }
 
 #[test]
 fn cog_index_epsg_standard_and_user_defined() {
-    let utm = index_with_geo_keys(GeoKeys {
-        model_type: Some(1),
-        projected_cs_type: Some(32610),
-        ..Default::default()
+    let utm = index_with_geo_keys(|g| {
+        g.model_type = Some(1);
+        g.projected_cs_type = Some(32610);
     });
     assert_eq!(utm.epsg(), Some(32610));
 
-    let wgs84 = index_with_geo_keys(GeoKeys {
-        model_type: Some(2),
-        geographic_type: Some(4326),
-        ..Default::default()
+    let wgs84 = index_with_geo_keys(|g| {
+        g.model_type = Some(2);
+        g.geographic_type = Some(4326);
     });
     assert_eq!(wgs84.epsg(), Some(4326));
 
     // User-defined projected CRS (32767) with base geographic datum (4326) must return None,
     // NOT Some(32767) and NOT Some(4326).
-    let custom_proj = index_with_geo_keys(GeoKeys {
-        model_type: Some(1),
-        projected_cs_type: Some(32767),
-        geographic_type: Some(4326),
-        ..Default::default()
+    let custom_proj = index_with_geo_keys(|g| {
+        g.model_type = Some(1);
+        g.projected_cs_type = Some(32767);
+        g.geographic_type = Some(4326);
     });
     assert_eq!(custom_proj.epsg(), None);
 
-    // User-defined geographic CRS (32767) must return None.
-    let custom_geog = index_with_geo_keys(GeoKeys {
-        model_type: Some(2),
-        geographic_type: Some(32767),
-        ..Default::default()
+    let custom_geog = index_with_geo_keys(|g| {
+        g.model_type = Some(2);
+        g.geographic_type = Some(32767);
     });
     assert_eq!(custom_geog.epsg(), None);
 
-    // Projected model with omitted projected_cs_type must not fall back to base geographic_type.
-    let omitted_pcs = index_with_geo_keys(GeoKeys {
-        model_type: Some(1),
-        projected_cs_type: None,
-        geographic_type: Some(4326),
-        ..Default::default()
+    // Projected model with omitted projected_cs_type must not fall back to geographic_type.
+    let omitted_pcs = index_with_geo_keys(|g| {
+        g.model_type = Some(1);
+        g.geographic_type = Some(4326);
     });
     assert_eq!(omitted_pcs.epsg(), None);
 
-    // Zero / empty GeoKeys return None.
-    let zero_pcs = index_with_geo_keys(GeoKeys {
-        projected_cs_type: Some(0),
-        ..Default::default()
-    });
+    let zero_pcs = index_with_geo_keys(|g| g.projected_cs_type = Some(0));
     assert_eq!(zero_pcs.epsg(), None);
-    assert_eq!(index_with_geo_keys(GeoKeys::default()).epsg(), None);
+    assert_eq!(index_with_geo_keys(|_| {}).epsg(), None);
+
+    let ellipsoidal = index_with_geo_keys(|g| {
+        g.geographic_type = Some(4326);
+        g.vertical_type = Some(4979);
+    });
+    assert_eq!(ellipsoidal.epsg(), Some(4979));
 }
 
 #[test]
 fn ifd_tile_distinguishes_data_sparse_and_out_of_range() {
-    // 2x2 tile grid, Chunky 3-band: tile (1, 0) is sparse (byte_count == 0).
+    // 2x2 tile grid, chunky 3-band: tile (1, 0) is sparse (byte_count == 0).
     let chunky = sample_ifd(
         PlanarConfig::Chunky,
         3,
         vec![100, 0, 300, 500],
         vec![128, 0, 200, 256],
     );
-    assert_eq!(
-        chunky.tile(0, 0, 0).unwrap(),
-        TileLocation::Data {
-            offset: 100,
-            len: 128
-        }
-    );
-    assert_eq!(
-        chunky.tile(0, 0, 2).unwrap(),
-        TileLocation::Data {
-            offset: 100,
-            len: 128
-        }
-    );
+    assert_eq!(chunky.tile_grid(), (2, 2));
+    assert_eq!(chunky.tile(0, 0, 0).unwrap(), data(100, 128));
+    assert_eq!(chunky.tile(0, 0, 2).unwrap(), data(100, 128));
     assert_eq!(chunky.tile(1, 0, 0).unwrap(), TileLocation::Sparse);
+    assert_eq!(chunky.tile(1, 0, 0).unwrap().byte_range(), None);
     assert!(matches!(
         chunky.tile(2, 0, 0),
         Err(TiffError::TileOutOfRange {
@@ -112,107 +107,73 @@ fn ifd_tile_distinguishes_data_sparse_and_out_of_range() {
     ));
     assert!(matches!(
         chunky.tile(0, 2, 0),
-        Err(TiffError::TileOutOfRange {
-            tx: 0,
-            ty: 2,
-            band: 0,
-            ..
-        })
+        Err(TiffError::TileOutOfRange { ty: 2, .. })
     ));
     assert!(matches!(
         chunky.tile(0, 0, 3),
-        Err(TiffError::TileOutOfRange {
-            tx: 0,
-            ty: 0,
-            band: 3,
-            ..
-        })
+        Err(TiffError::TileOutOfRange { band: 3, .. })
     ));
 
-    // 2x2 tile grid, Planar 2-band: band 1 tile (0, 0) is sparse, band 1 tile (1, 1) has data.
+    // 2x2 tile grid, planar 2-band: band 1 tile (0, 0) is sparse, band 1 tile (1, 1) has data.
     let planar = sample_ifd(
         PlanarConfig::Planar,
         2,
         vec![10, 20, 30, 40, 0, 60, 70, 80],
         vec![11, 22, 33, 44, 0, 66, 77, 88],
     );
-    assert_eq!(
-        planar.tile(1, 0, 0).unwrap(),
-        TileLocation::Data {
-            offset: 20,
-            len: 22
-        }
-    );
+    assert_eq!(planar.tile(1, 0, 0).unwrap(), data(20, 22));
     assert_eq!(planar.tile(0, 0, 1).unwrap(), TileLocation::Sparse);
-    assert_eq!(
-        planar.tile(1, 1, 1).unwrap(),
-        TileLocation::Data {
-            offset: 80,
-            len: 88
-        }
-    );
+    assert_eq!(planar.tile(1, 1, 1).unwrap(), data(80, 88));
+    let err = planar.tile(0, 0, 2).unwrap_err();
     assert!(matches!(
-        planar.tile(0, 0, 2),
-        Err(TiffError::TileOutOfRange {
+        err,
+        TiffError::TileOutOfRange {
             band: 2,
             bands: 2,
             ..
-        })
+        }
     ));
+    assert_eq!(err.kind(), ErrorKind::OutOfBounds);
 }
 
 #[test]
 fn tiff_error_kind_classifies_every_variant() {
     let cases: &[(TiffError, ErrorKind)] = &[
         (
-            TiffError::NeedMoreBytes {
+            TiffError::Truncated {
                 required: 128,
                 available: 64,
             },
-            ErrorKind::Corrupt,
-        ),
-        (
-            TiffError::NeedRange {
-                offset: 1024,
-                end: 2048,
-            },
-            ErrorKind::Corrupt,
+            ErrorKind::Incomplete,
         ),
         (TiffError::InvalidHeader, ErrorKind::Corrupt),
+        (TiffError::corrupt("IFD cycle"), ErrorKind::Corrupt),
+        (TiffError::InvalidRpc, ErrorKind::Corrupt),
         (
-            TiffError::UnsupportedSampleFormat {
+            Unsupported::SampleFormat {
                 format: 9,
                 bits: 32,
-            },
+            }
+            .into(),
             ErrorKind::Unsupported,
         ),
+        (Unsupported::Predictor(99).into(), ErrorKind::Unsupported),
         (
-            TiffError::UnsupportedCompression(999),
+            Unsupported::PredictorForSampleType {
+                predictor: Predictor::FloatingPoint,
+                sample_type: SampleType::Uint8,
+            }
+            .into(),
             ErrorKind::Unsupported,
         ),
-        (TiffError::UnsupportedPredictor(99), ErrorKind::Unsupported),
+        (Unsupported::YCbCr.into(), ErrorKind::Unsupported),
+        (Unsupported::NotTiled.into(), ErrorKind::Unsupported),
+        (Unsupported::TooFewGcps(2).into(), ErrorKind::Unsupported),
         (
-            TiffError::UnsupportedPredictorForSampleType {
-                predictor: 3,
-                predictor_name: "FloatingPoint",
-                sample_type: "uint8",
-            },
+            Unsupported::HeterogeneousBands.into(),
             ErrorKind::Unsupported,
         ),
-        (
-            TiffError::UnsupportedPhotometric {
-                code: 8,
-                name: "CIELab",
-            },
-            ErrorKind::Unsupported,
-        ),
-        (TiffError::NotTiled, ErrorKind::Unsupported),
-        (TiffError::MissingGeoTransform, ErrorKind::Unsupported),
-        (
-            TiffError::UnsupportedGcpGeoreferencing(4),
-            ErrorKind::Unsupported,
-        ),
-        (TiffError::Corrupt("IFD cycle"), ErrorKind::Corrupt),
+        (TiffError::limit("max_ifds"), ErrorKind::LimitExceeded),
         (
             TiffError::TileOutOfRange {
                 tx: 4,
@@ -225,82 +186,146 @@ fn tiff_error_kind_classifies_every_variant() {
             ErrorKind::OutOfBounds,
         ),
     ];
-
     for (err, expected) in cases {
         assert_eq!(err.kind(), *expected, "unexpected kind for {err:?}");
     }
-    // Crate-root re-export matches types::ErrorKind.
-    let root_kind: crate::ErrorKind = ErrorKind::OutOfBounds;
-    assert_eq!(root_kind, ErrorKind::OutOfBounds);
 }
 
 #[test]
-fn tile_byte_range_checked_handles_valid_sparse_and_overflow() {
+fn error_display_includes_context_and_names() {
+    let e = TiffError::corrupt("bad thing").in_ifd(Some(324), 8);
+    assert_eq!(
+        e.to_string(),
+        "corrupt TIFF structure: bad thing (tag 324, IFD at offset 8)"
+    );
+    // Context set closer to the fault wins.
+    assert_eq!(e.clone().in_ifd(Some(1), 99), e);
+    assert_eq!(
+        TiffError::corrupt("x").to_string(),
+        "corrupt TIFF structure: x"
+    );
+    let e: TiffError = Unsupported::PredictorForSampleType {
+        predictor: Predictor::FloatingPoint,
+        sample_type: SampleType::Uint8,
+    }
+    .into();
+    assert_eq!(
+        e.to_string(),
+        "unsupported: floating-point predictor for uint8 (8-bit unsigned integer) samples"
+    );
+    assert_eq!(Photometric::from_code(8).to_string(), "CIELab");
+    assert_eq!(Photometric::from_code(7).to_string(), "photometric 7");
+    assert_eq!(Photometric::from_code(7).tiff_code(), 7);
+}
+
+#[test]
+fn compression_and_photometric_round_trip_codes() {
+    for code in [
+        1u16, 5, 7, 8, 32773, 34887, 50000, 50001, 50002, 9, 0, 65535,
+    ] {
+        assert_eq!(Compression::from_code(code).tiff_code(), code);
+    }
+    assert_eq!(Compression::from_code(32946), Compression::Deflate);
+    assert_eq!(Compression::from_code(52546), Compression::Jxl);
+    assert_eq!(Compression::from_code(34661), Compression::Other(34661));
+    for code in [
+        0u16, 1, 2, 3, 4, 5, 6, 8, 9, 10, 32803, 32844, 32845, 34892, 7, 999,
+    ] {
+        assert_eq!(Photometric::from_code(code).tiff_code(), code);
+    }
+}
+
+#[test]
+fn byte_range_invariants() {
+    assert_eq!(ByteRange::new(5, 4), None);
+    assert_eq!(ByteRange::from_offset_len(u64::MAX, 1), None);
+    let r = ByteRange::new(10, 25).unwrap();
+    assert_eq!(
+        (r.start(), r.end(), r.len(), r.is_empty()),
+        (10, 25, 15, false)
+    );
+    assert!(ByteRange::new(3, 3).unwrap().is_empty());
+    assert_eq!(Range::from(r), 10..25);
+    assert_eq!(r.to_string(), "[10..25)");
+}
+
+#[test]
+fn tile_byte_range_overflow_is_an_error_not_a_panic() {
     let ifd = sample_ifd(
         PlanarConfig::Chunky,
         1,
         vec![100, 0, u64::MAX - 4, 500],
         vec![64, 0, 16, 128],
     );
-    assert_eq!(ifd.tile_byte_range_checked(0, 0, 0), Some(100..164));
-    assert_eq!(ifd.tile_byte_range_checked(1, 0, 0), None); // sparse
-    assert_eq!(ifd.tile_byte_range_checked(0, 1, 0), None); // offset + len u64 overflow
-    assert_eq!(ifd.tile(0, 0, 0).unwrap().byte_range(), Some(100..164));
-    assert_eq!(ifd.tile(1, 0, 0).unwrap().byte_range(), None);
+    assert_eq!(ifd.tile(0, 0, 0).unwrap(), data(100, 64));
+    assert_eq!(ifd.tile(1, 0, 0).unwrap(), TileLocation::Sparse);
+    assert!(matches!(
+        ifd.tile(0, 1, 0),
+        Err(TiffError::Corrupt {
+            what: "tile byte range overflows u64",
+            ..
+        })
+    ));
+}
 
+#[test]
+fn huge_hand_built_grids_never_panic_or_wrap() {
     // Planar grid whose `band * (tiles_across * tiles_down)` overflows `usize` on both
-    // 32-bit (wasm32) and 64-bit targets must return `None` instead of panicking or wrapping.
+    // 32-bit (wasm32) and 64-bit targets.
     let mut huge_planar = sample_ifd(PlanarConfig::Planar, u16::MAX, vec![10], vec![20]);
     huge_planar.tiles_across = u32::MAX;
     huge_planar.tiles_down = u32::MAX;
-    assert_eq!(huge_planar.tile_byte_range_checked(0, 0, 2), None);
+    assert!(matches!(
+        huge_planar.tile(u32::MAX - 1, u32::MAX - 1, u16::MAX - 1),
+        Err(TiffError::TileOutOfRange { .. })
+    ));
+    assert!(matches!(
+        huge_planar.tile(0, 0, 2),
+        Err(TiffError::TileOutOfRange { .. })
+    ));
 
-    // Also verify 65_536 x 65_536 planar grid (wasm32 usize overflow) never panics.
+    // 65_536 x 65_536 planar grid (wasm32 usize overflow).
     let mut wasm_overflow_grid = sample_ifd(PlanarConfig::Planar, 2, vec![10], vec![20]);
     wasm_overflow_grid.tiles_across = 65_536;
     wasm_overflow_grid.tiles_down = 65_536;
-    assert_eq!(wasm_overflow_grid.tile_byte_range_checked(0, 0, 1), None);
+    assert!(wasm_overflow_grid.tile(0, 0, 1).is_err());
 }
 
 #[test]
-fn tile_index_overflow_saturates_instead_of_wrapping() {
-    // Hand-built (hostile) grid whose planar index overflows usize on every target.
-    let mut ifd = sample_ifd(PlanarConfig::Planar, 2, vec![10; 8], vec![4; 8]);
-    ifd.tiles_across = u32::MAX;
-    ifd.tiles_down = u32::MAX;
-    ifd.samples_per_pixel = u16::MAX;
-    let (tx, ty, band) = (u32::MAX - 1, u32::MAX - 1, u16::MAX - 1);
-    assert_eq!(ifd.tile_index(tx, ty, band), usize::MAX);
-    assert_eq!(ifd.checked_tile_index(tx, ty, band), None);
-    assert!(matches!(
-        ifd.tile(tx, ty, band),
-        Err(TiffError::TileOutOfRange { .. })
-    ));
-    assert_eq!(ifd.tile_byte_range(tx, ty, band), None);
-}
-
-#[test]
-fn checked_tile_index_rejects_out_of_range_coordinates() {
+fn planar_index_is_band_major() {
     let ifd = sample_ifd(PlanarConfig::Planar, 2, (0..8).collect(), vec![4; 8]);
     // 512x512 with 256x256 tiles: 2x2 grid, 2 planes.
-    assert_eq!(ifd.checked_tile_index(1, 1, 1), Some(7));
-    assert_eq!(ifd.tile_index(1, 1, 1), 7);
-    assert_eq!(ifd.checked_tile_index(2, 0, 0), None);
-    assert_eq!(ifd.checked_tile_index(0, 2, 0), None);
-    assert_eq!(ifd.checked_tile_index(0, 0, 2), None);
+    assert_eq!(ifd.tile(1, 1, 1).unwrap(), data(7, 4));
+    assert_eq!(ifd.tile(1, 0, 1).unwrap(), data(5, 4));
+    assert_eq!(ifd.tile(0, 1, 0).unwrap(), data(2, 4));
 }
 
 #[test]
-fn try_full_res_is_none_for_empty_index() {
-    let empty = crate::fixture::CogIndexBuilder::from_ifds(Vec::new()).build();
-    assert!(empty.try_full_res().is_none());
-    let one = crate::fixture::CogIndexBuilder::from_ifds(vec![sample_ifd(
-        PlanarConfig::Chunky,
-        1,
-        vec![0; 4],
-        vec![1; 4],
-    )])
-    .build();
-    assert_eq!(one.try_full_res().map(|i| i.width), Some(512));
-    assert!(std::ptr::eq(one.try_full_res().unwrap(), one.full_res()));
+fn levels_is_exact_size_and_double_ended() {
+    let full = sample_ifd(PlanarConfig::Chunky, 1, vec![0; 4], vec![1; 4]);
+    let ov = IfdBuilder::new(256, 256).build();
+    let one = CogIndexBuilder::new(full.clone()).build();
+    assert_eq!(one.levels().len(), 1);
+    assert!(one.overviews().is_empty());
+    let two = CogIndexBuilder::new(full).overview(ov).build();
+    let mut it = two.levels();
+    assert_eq!(it.len(), 2);
+    assert_eq!(it.next_back().map(Ifd::size), Some((256, 256)));
+    assert_eq!(it.len(), 1);
+    assert_eq!(it.next().map(Ifd::size), Some((512, 512)));
+    assert_eq!(it.next(), None);
+    assert!(core::ptr::eq(two.levels().next().unwrap(), two.full_res()));
+}
+
+#[test]
+fn strip_block_height_is_short_only_for_the_last_strip() {
+    let mut ifd = IfdBuilder::new(10, 10).tile_size(10, 4).build();
+    ifd.layout.chunking = Chunking::Strips { rows_per_strip: 4 };
+    assert_eq!(ifd.tile_grid(), (1, 3));
+    assert_eq!(
+        (0..3).map(|ty| ifd.block_height(ty)).collect::<Vec<_>>(),
+        vec![4, 4, 2]
+    );
+    ifd.layout.chunking = Chunking::Tiles;
+    assert_eq!(ifd.block_height(2), 4);
 }
