@@ -105,6 +105,11 @@ pub mod rpc;
 pub mod tags;
 mod types;
 
+/// Compiles the README examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 pub use buffer::{HeaderBuffer, Parse, ParseLimits};
 pub use error::{ErrorKind, TiffError, Unsupported};
 pub use geo::{
