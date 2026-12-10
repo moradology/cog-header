@@ -1515,3 +1515,69 @@ fn main_ifd_offset_tracks_full_res_ifd_when_ifd0_is_mask() {
         Some("-9999")
     );
 }
+
+fn sparse_tiff_for_wave_tests() -> Vec<u8> {
+    // 4x4 tiles over a 16x16 image: tile tables are out-of-line.
+    crate::fixture::RawTiffBuilder::new(16, 16)
+        .tiled(4, 4)
+        .tiles_bytes(vec![vec![7u8; 16]; 16])
+        .build()
+}
+
+#[test]
+fn sparse_parse_spans_adjacent_uncoalesced_chunks() {
+    let tiff = sparse_tiff_for_wave_tests();
+    let expected = parse_cog(&tiff).unwrap();
+    for step in [1usize, 3, 7, 16] {
+        let chunks: Vec<(u64, Vec<u8>)> = tiff
+            .chunks(step)
+            .enumerate()
+            .map(|(i, c)| ((i * step) as u64, c.to_vec()))
+            .collect();
+        let got = parse_cog_sparse(&chunks).unwrap_or_else(|e| panic!("step {step}: {e:?}"));
+        assert_eq!(got.ifd_offsets, expected.ifd_offsets, "step {step}");
+        assert_eq!(got.ifds.len(), expected.ifds.len());
+        match parse_cog_sparse_batch(&chunks).unwrap() {
+            SparseParseResult::Complete(_) => {}
+            other => panic!("step {step}: {other:?}"),
+        }
+        // Overlapping chunks too.
+        let overlapping: Vec<(u64, Vec<u8>)> = chunks
+            .iter()
+            .map(|(o, c)| {
+                let start = o.saturating_sub(2) as usize;
+                (start as u64, tiff[start..(*o as usize + c.len())].to_vec())
+            })
+            .collect();
+        parse_cog_sparse(&overlapping).unwrap();
+    }
+}
+
+#[test]
+fn batch_parse_reports_needs_ranges_not_corrupt_for_out_of_line_dimensions() {
+    let mut tiff = sparse_tiff_for_wave_tests();
+    // Rewrite ImageWidth as a 2-element LONG array stored out-of-line in an appended tail.
+    let ifd = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+    let n = u16::from_le_bytes(tiff[ifd..ifd + 2].try_into().unwrap()) as usize;
+    let entry = (0..n)
+        .map(|i| ifd + 2 + i * 12)
+        .find(|&e| u16::from_le_bytes(tiff[e..e + 2].try_into().unwrap()) == TAG_IMAGE_WIDTH)
+        .expect("ImageWidth entry");
+    let tail = tiff.len() as u32;
+    tiff[entry + 2..entry + 4].copy_from_slice(&TYPE_LONG.to_le_bytes());
+    tiff[entry + 4..entry + 8].copy_from_slice(&2u32.to_le_bytes());
+    tiff[entry + 8..entry + 12].copy_from_slice(&tail.to_le_bytes());
+    tiff.extend_from_slice(&16u32.to_le_bytes());
+    tiff.extend_from_slice(&16u32.to_le_bytes());
+
+    let head = vec![(0u64, tiff[..tail as usize].to_vec())];
+    match parse_cog_sparse_batch(&head).unwrap() {
+        SparseParseResult::NeedsRanges(r) => assert!(r.iter().any(|&(s, _)| s == u64::from(tail))),
+        other => panic!("expected NeedsRanges, got {other:?}"),
+    }
+    let full = vec![(0u64, tiff.clone())];
+    assert!(matches!(
+        parse_cog_sparse_batch(&full).unwrap(),
+        SparseParseResult::Complete(_)
+    ));
+}

@@ -2,6 +2,7 @@ use crate::gdal_meta::{extract_gdal_rpc_items, parse_gdal_metadata};
 use crate::geo::Affine2D;
 #[allow(unused_imports)]
 use crate::prelude::*;
+use alloc::borrow::Cow;
 use crate::tags::*;
 use crate::types::{
     BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, Georef, IfdMeta, MaskBlockLayout,
@@ -72,7 +73,7 @@ fn is_recognized_tag(tag: u16) -> bool {
 #[derive(Clone, Copy)]
 enum Backing<'a> {
     Contiguous(&'a [u8]),
-    Sparse(&'a [(u64, Vec<u8>)]),
+    Sparse(&'a [(u64, Cow<'a, [u8]>)]),
 }
 
 impl<'a> Backing<'a> {
@@ -93,6 +94,7 @@ impl<'a> Backing<'a> {
             }
             Self::Sparse(chunks) => {
                 for (base, data) in chunks {
+                    let data: &'a [u8] = data;
                     let chunk_end = base.saturating_add(data.len() as u64);
                     if offset >= *base && end <= chunk_end {
                         let s = (offset - *base) as usize;
@@ -608,7 +610,8 @@ pub fn read_nodata_tag_at(
 
 /// Multi-range sans-IO sparse TIFF/BigTIFF parser.
 pub fn parse_cog_sparse_batch(chunks: &[(u64, Vec<u8>)]) -> Result<SparseParseResult, TiffError> {
-    parse_cog_inner(Backing::Sparse(chunks), true)
+    let merged = coalesce_chunks(chunks);
+    parse_cog_inner(Backing::Sparse(&merged), true)
 }
 
 /// Sparse sans-IO parser over `(offset, bytes)` chunks.
@@ -616,7 +619,30 @@ pub fn parse_cog_sparse_batch(chunks: &[(u64, Vec<u8>)]) -> Result<SparseParseRe
 /// Returns [`TiffError::NeedRange`] for the first missing range; see [`parse_cog_sparse_batch`]
 /// to collect all currently knowable missing ranges per round.
 pub fn parse_cog_sparse(chunks: &[(u64, Vec<u8>)]) -> Result<CogIndex, TiffError> {
-    parse_cog_with_backing(Backing::Sparse(chunks))
+    let merged = coalesce_chunks(chunks);
+    parse_cog_with_backing(Backing::Sparse(&merged))
+}
+
+/// Sort `chunks` and merge any that overlap or touch, so a read spanning a chunk boundary can be
+/// served from one contiguous slice. Chunks that touch nothing stay borrowed (no copy).
+fn coalesce_chunks(chunks: &[(u64, Vec<u8>)]) -> Vec<(u64, Cow<'_, [u8]>)> {
+    let mut sorted: Vec<&(u64, Vec<u8>)> = chunks.iter().filter(|c| !c.1.is_empty()).collect();
+    sorted.sort_by_key(|c| c.0);
+    let mut out: Vec<(u64, Cow<'_, [u8]>)> = Vec::with_capacity(sorted.len());
+    for (base, data) in sorted.into_iter().map(|c| (c.0, &c.1)) {
+        if let Some((cur_base, cur)) = out.last_mut() {
+            let cur_end = cur_base.saturating_add(cur.len() as u64);
+            if base <= cur_end {
+                let skip = (cur_end - base) as usize;
+                if skip < data.len() {
+                    cur.to_mut().extend_from_slice(&data[skip..]);
+                }
+                continue;
+            }
+        }
+        out.push((base, Cow::Borrowed(data.as_slice())));
+    }
+    out
 }
 
 struct TiffHeader<'a> {
@@ -1163,10 +1189,14 @@ fn decode_ifd_tags(
             _ => {}
         }
     }
-    if missing.is_some() && is_first_image_ifd && (raw.subfile_type & 4) == 0 {
+    if is_first_image_ifd && (raw.subfile_type & 4) == 0 {
         let has_data =
             (has_tile_offsets && has_tile_counts) || (has_strip_offsets && has_strip_counts);
-        if raw.width == 0 || raw.height == 0 || !has_data {
+        // Out-of-line (not yet resident) values make zeros/absences unreliable: only judge once
+        // nothing is outstanding, otherwise report `NeedsRanges` first.
+        if missing.as_deref().is_some_and(Vec::is_empty)
+            && (raw.width == 0 || raw.height == 0 || !has_data)
+        {
             return Err(TiffError::Corrupt(
                 "IFD 0 missing required image dimensions or tile/strip tables",
             ));
