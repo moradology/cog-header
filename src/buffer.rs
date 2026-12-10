@@ -72,13 +72,22 @@ pub enum Parse<T> {
 /// # }
 /// # fn run(file: &[u8]) -> Result<(), cog_header::TiffError> {
 /// let mut buf = HeaderBuffer::new();
+/// // The speculative prefix may be short; follow-up fetches must not be.
 /// buf.insert(0, &file[..file.len().min(16 * 1024)]);
 /// let index = loop {
 ///     match buf.parse(&ParseLimits::default())? {
 ///         Parse::Complete(index) => break index,
 ///         Parse::Incomplete(ranges) => {
 ///             for r in ranges {
-///                 buf.insert(r.start(), fetch(file, r));
+///                 let bytes = fetch(file, r);
+///                 if (bytes.len() as u64) < r.len() {
+///                     // Past EOF: retrying would request the same range forever.
+///                     return Err(cog_header::TiffError::Truncated {
+///                         required: r.end(),
+///                         available: r.start() + bytes.len() as u64,
+///                     });
+///                 }
+///                 buf.insert(r.start(), bytes);
 ///             }
 ///         }
 ///     }
@@ -261,6 +270,29 @@ mod tests {
         }
         assert_eq!(seq.chunks.len(), 1);
         assert_eq!(seq.resident_len(), 8000);
+    }
+
+    #[test]
+    fn short_follow_up_fetch_makes_no_progress() {
+        // A truncated file: the parser keeps asking for the same range once the fetcher
+        // clamps at EOF, so callers must treat a short follow-up fetch as truncation.
+        let mut file = vec![b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0];
+        file.truncate(10);
+        let mut b = HeaderBuffer::new();
+        b.insert(0, &file);
+        let Parse::Incomplete(first) = b.parse(&ParseLimits::default()).unwrap() else {
+            panic!("truncated file must be incomplete");
+        };
+        for r in &first {
+            let end = (r.end() as usize).min(file.len());
+            let got = &file[(r.start() as usize).min(end)..end];
+            assert!((got.len() as u64) < r.len());
+            b.insert(r.start(), got);
+        }
+        let Parse::Incomplete(second) = b.parse(&ParseLimits::default()).unwrap() else {
+            panic!("still incomplete");
+        };
+        assert_eq!(first, second);
     }
 
     #[test]

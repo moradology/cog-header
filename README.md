@@ -28,7 +28,7 @@ fn inspect(header_and_ifds: &[u8]) -> Result<(), TiffError> {
 }
 ```
 
-For remote files, insert the first 16–128 KiB into a `HeaderBuffer`, fetch whatever ranges `parse` asks for, insert them, and parse again until it returns `Parse::Complete(index)`:
+For remote files, insert the first 16–128 KiB into a `HeaderBuffer`, fetch whatever ranges `parse` asks for (each fetch must return the full range, or the file is truncated), insert them, and parse again until it returns `Parse::Complete(index)`:
 
 ```rust
 use cog_header::{ByteRange, CogIndex, HeaderBuffer, Parse, ParseLimits, TiffError};
@@ -41,7 +41,15 @@ fn open(fetch: impl Fn(ByteRange) -> Vec<u8>) -> Result<CogIndex, TiffError> {
             Parse::Complete(index) => return Ok(index),
             Parse::Incomplete(ranges) => {
                 for r in ranges {
-                    buf.insert(r.start(), &fetch(r));
+                    let bytes = fetch(r);
+                    // A short follow-up fetch (past EOF) would repeat the same request forever.
+                    if (bytes.len() as u64) < r.len() {
+                        return Err(TiffError::Truncated {
+                            required: r.end(),
+                            available: r.start() + bytes.len() as u64,
+                        });
+                    }
+                    buf.insert(r.start(), &bytes);
                 }
             }
         }
