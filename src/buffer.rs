@@ -118,6 +118,18 @@ impl HeaderBuffer {
             self.chunks.insert(lo, (offset, bytes.to_vec()));
             return;
         }
+        if hi - lo == 1 {
+            let (base, data) = &mut self.chunks[lo];
+            let chunk_end = *base + data.len() as u64;
+            if end <= chunk_end && offset >= *base {
+                return; // wholly resident; existing bytes win
+            }
+            if offset >= *base {
+                // Right-edge extension: append only the new tail.
+                data.extend_from_slice(&bytes[(chunk_end - offset) as usize..]);
+                return;
+            }
+        }
         let start = offset.min(self.chunks[lo].0);
         let (last_base, last) = &self.chunks[hi - 1];
         let merged_end = end.max(last_base + last.len() as u64);
@@ -230,6 +242,25 @@ mod tests {
         // Saturates at u64::MAX instead of overflowing.
         b.insert(u64::MAX - 1, &[1, 2, 3]);
         assert_eq!(b.chunks.last().unwrap().1, vec![1]);
+    }
+
+    #[test]
+    fn contained_and_right_edge_inserts_extend_in_place() {
+        let mut b = HeaderBuffer::new();
+        b.insert(4, &[1, 2, 3, 4]);
+        b.insert(5, &[9, 9]); // contained: no change
+        assert_eq!(b.chunks, vec![(4, vec![1, 2, 3, 4])]);
+        b.insert(6, &[9, 9, 5, 6]); // overlaps the right edge
+        assert_eq!(b.chunks, vec![(4, vec![1, 2, 3, 4, 5, 6])]);
+        b.insert(10, &[7]); // touches the right edge
+        assert_eq!(b.chunks, vec![(4, vec![1, 2, 3, 4, 5, 6, 7])]);
+        // Many sequential appends keep one chunk and never reallocate below capacity growth.
+        let mut seq = HeaderBuffer::new();
+        for i in 0..1000u64 {
+            seq.insert(i * 8, &[i as u8; 8]);
+        }
+        assert_eq!(seq.chunks.len(), 1);
+        assert_eq!(seq.resident_len(), 8000);
     }
 
     #[test]
