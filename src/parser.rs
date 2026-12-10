@@ -2,13 +2,13 @@ use crate::gdal_meta::{extract_gdal_rpc_items, parse_gdal_metadata};
 use crate::geo::Affine2D;
 #[allow(unused_imports)]
 use crate::prelude::*;
-use alloc::borrow::Cow;
 use crate::tags::*;
 use crate::types::{
     BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, Georef, IfdMeta, MaskBlockLayout,
     MaskIfdMeta, PlanarConfig, Predictor, SampleType, TiffError, YCbCrParams, photometric_name,
     sample_type_label,
 };
+use alloc::borrow::Cow;
 
 // Defensive parser caps against hostile BigTIFF/TIFF overflows and OOMs
 const MAX_IFD_ENTRIES: u64 = 65_536;
@@ -67,6 +67,7 @@ fn is_recognized_tag(tag: u16) -> bool {
             | TAG_GDAL_NODATA
             | TAG_LERC_PARAMETERS
             | TAG_RPC_COEFFICIENT
+            | TAG_SUB_IFDS
     )
 }
 
@@ -1846,6 +1847,20 @@ const fn per_band_bytes(n_bands: usize) -> usize {
     n_bands.saturating_mul(per_band)
 }
 
+impl CogParseState {
+    /// Charge the per-band vectors `finalize_cog_index` is about to allocate. Shared by every
+    /// traversal so the budget is accounted identically. (The raw `GDAL_METADATA` text is not
+    /// retained by the index itself; callers that return a copy, like the GTG grid parser,
+    /// charge that copy separately.)
+    fn charge_index_finalization(&mut self) -> Result<(), TiffError> {
+        let n_bands = self
+            .ifds
+            .first()
+            .map_or(0, |i| usize::from(i.samples_per_pixel));
+        self.charge_meta_bytes(per_band_bytes(n_bands))
+    }
+}
+
 fn finalize_cog_index(
     byte_order: ByteOrder,
     is_bigtiff: bool,
@@ -2003,6 +2018,9 @@ fn parse_cog_inner(
         return Ok(SparseParseResult::NeedsRanges(m));
     }
 
+    if !state.ifds.is_empty() {
+        state.charge_index_finalization()?;
+    }
     Ok(SparseParseResult::Complete(Box::new(finalize_cog_index(
         reader.bo, is_bigtiff, state,
     )?)))

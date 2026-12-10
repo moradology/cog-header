@@ -1636,3 +1636,59 @@ fn attach_rpc_leaves_index_untouched_when_an_overview_affine_is_singular() {
         .collect();
     assert_eq!(before, after);
 }
+
+#[test]
+fn duplicate_sub_ifds_tag_is_rejected() {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"II");
+    buf.extend_from_slice(&42u16.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    for _ in 0..2 {
+        buf.extend_from_slice(&TAG_SUB_IFDS.to_le_bytes());
+        buf.extend_from_slice(&TYPE_LONG.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    for err in [
+        parse_cog(&buf).unwrap_err(),
+        gtg::parse_grid_ifds(&buf).unwrap_err(),
+    ] {
+        assert!(
+            matches!(err, TiffError::Corrupt("duplicate TIFF tag in IFD")),
+            "got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn index_finalization_charges_per_band_bytes() {
+    let xml = "<GDALMetadata><Item name=\"SCALE\" sample=\"0\">2</Item></GDALMetadata>";
+    let buf = crate::fixture::RawTiffBuilder::new(4, 4)
+        .bands(3)
+        .photometric(2)
+        .gdal_metadata(xml)
+        .tiled(4, 4)
+        .pixels_bytes(vec![0u8; 4 * 4 * 3])
+        .build();
+    let reader = Reader {
+        backing: Backing::Contiguous(&buf),
+        bo: ByteOrder::Little,
+    };
+    let (entries, _) = parse_ifd_entries(&reader, 8, false).unwrap();
+    let need = per_band_bytes(3);
+
+    let mut exact = CogParseState::new();
+    parse_single_ifd(&reader, 8, &entries, &mut exact).unwrap();
+    exact.total_meta_bytes = MAX_COG_METADATA_BYTES - need;
+    exact.charge_index_finalization().expect("exact fit");
+
+    let mut over = CogParseState::new();
+    parse_single_ifd(&reader, 8, &entries, &mut over).unwrap();
+    over.total_meta_bytes = MAX_COG_METADATA_BYTES - need + 1;
+    assert!(matches!(
+        over.charge_index_finalization(),
+        Err(TiffError::Corrupt(msg)) if msg.contains("metadata budget")
+    ));
+}
