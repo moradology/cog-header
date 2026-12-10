@@ -1491,3 +1491,27 @@ fn read_nodata_tag_returns_raw_text_or_none() {
     let idx = parse_cog(&without).unwrap();
     assert_eq!(read_nodata_tag(&without, &idx).unwrap(), None);
 }
+
+#[test]
+fn main_ifd_offset_tracks_full_res_ifd_when_ifd0_is_mask() {
+    use crate::fixture::RawTiffBuilder;
+    let page = |st: Option<u32>, nodata: &str| {
+        let mut b = RawTiffBuilder::new(8, 8)
+            .tiled(8, 8)
+            .pixels_bytes(vec![0u8; 64])
+            .nodata(nodata);
+        if let Some(st) = st {
+            b = b.new_subfile_type(st);
+        }
+        b
+    };
+    let tiff = page(Some(4), "1").page(page(None, "-9999")).build();
+    let idx = parse_cog(&tiff).unwrap();
+    assert_eq!(idx.ifds.len(), 1);
+    assert_eq!(idx.main_ifd_offset, idx.ifd_offsets[0]);
+    assert_ne!(idx.main_ifd_offset, 8, "IFD 0 is the mask IFD");
+    assert_eq!(
+        read_nodata_tag(&tiff, &idx).unwrap().as_deref(),
+        Some("-9999")
+    );
+}

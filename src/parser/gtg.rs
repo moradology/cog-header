@@ -149,7 +149,7 @@ pub fn parse_grid_ifds_with_limits(
         state.charge_meta_bytes(per_band_bytes(n_bands))?;
         parsed_tag_bytes = state.parsed_tag_bytes;
         total_meta_bytes = state.total_meta_bytes;
-        let index = finalize_cog_index(reader.bo, header.is_bigtiff, offset, state)?;
+        let index = finalize_cog_index(reader.bo, header.is_bigtiff, state)?;
         let me = out.len();
         out.push(GridIfd {
             index,

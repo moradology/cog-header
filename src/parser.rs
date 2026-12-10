@@ -1819,7 +1819,6 @@ const fn per_band_bytes(n_bands: usize) -> usize {
 fn finalize_cog_index(
     byte_order: ByteOrder,
     is_bigtiff: bool,
-    main_ifd_offset: u64,
     state: CogParseState,
 ) -> Result<CogIndex, TiffError> {
     if state.ifds.is_empty() {
@@ -1837,6 +1836,9 @@ fn finalize_cog_index(
         });
     }
     let (mut ifds, ifd_offsets): (Vec<IfdMeta>, Vec<u64>) = paired.into_iter().unzip();
+    // The main IFD is the pinned full-resolution image IFD (`ifds[0]`), which is not
+    // necessarily the first IFD in the file when IFD 0 is a transparency mask.
+    let main_ifd_offset = ifd_offsets[0];
 
     // Attach internal transparency mask IFDs to matching image IFDs by (width, height)
     for m in state.mask_ifds {
@@ -1972,7 +1974,7 @@ fn parse_cog_inner(
     }
 
     Ok(SparseParseResult::Complete(Box::new(finalize_cog_index(
-        reader.bo, is_bigtiff, first_ifd, state,
+        reader.bo, is_bigtiff, state,
     )?)))
 }
 
