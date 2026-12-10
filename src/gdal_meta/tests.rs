@@ -2,10 +2,14 @@ use super::*;
 #[allow(unused_imports)]
 use crate::prelude::*;
 
+fn unlimited() -> usize {
+    usize::MAX
+}
+
 fn parse_gdal_scale_offset(xml: &str, scales: &mut [f64], offsets: &mut [f64]) {
     let mut meta = vec![Vec::new(); scales.len()];
     let mut desc = vec![String::new(); scales.len()];
-    parse_gdal_metadata(xml, scales, offsets, &mut meta, &mut desc);
+    parse_gdal_metadata(xml, scales, offsets, &mut meta, &mut desc, &mut unlimited()).unwrap();
 }
 
 #[test]
@@ -36,7 +40,15 @@ fn oversized_gdal_metadata_name_is_skipped() {
     let mut offsets = [0.0f64];
     let mut meta = vec![Vec::new(); 1];
     let mut desc = vec![String::new(); 1];
-    parse_gdal_metadata(&xml, &mut scales, &mut offsets, &mut meta, &mut desc);
+    parse_gdal_metadata(
+        &xml,
+        &mut scales,
+        &mut offsets,
+        &mut meta,
+        &mut desc,
+        &mut unlimited(),
+    )
+    .unwrap();
     assert_eq!(meta[0], vec![("ok".to_string(), "y".to_string())]);
 }
 
@@ -59,7 +71,15 @@ fn gdal_metadata_unescapes_gdal_double_escaped_values() {
     let mut offsets = [0.0f64];
     let mut meta = vec![Vec::new(); 1];
     let mut desc = vec![String::new(); 1];
-    parse_gdal_metadata(xml, &mut scales, &mut offsets, &mut meta, &mut desc);
+    parse_gdal_metadata(
+        xml,
+        &mut scales,
+        &mut offsets,
+        &mut meta,
+        &mut desc,
+        &mut unlimited(),
+    )
+    .unwrap();
 
     assert_eq!(desc[0], "Reflectance & Emissivity");
     assert_eq!(
@@ -88,7 +108,15 @@ fn gdal_metadata_unescapes_single_escaped_numeric_and_attribute_entities() {
     let mut offsets = [0.0f64];
     let mut meta = vec![Vec::new(); 1];
     let mut desc = vec![String::new(); 1];
-    parse_gdal_metadata(xml, &mut scales, &mut offsets, &mut meta, &mut desc);
+    parse_gdal_metadata(
+        xml,
+        &mut scales,
+        &mut offsets,
+        &mut meta,
+        &mut desc,
+        &mut unlimited(),
+    )
+    .unwrap();
 
     assert_eq!(
         meta[0],
@@ -112,7 +140,15 @@ fn gdal_metadata_malformed_entities_pass_through_safely() {
     let mut offsets = [0.0f64];
     let mut meta = vec![Vec::new(); 1];
     let mut desc = vec![String::new(); 1];
-    parse_gdal_metadata(xml, &mut scales, &mut offsets, &mut meta, &mut desc);
+    parse_gdal_metadata(
+        xml,
+        &mut scales,
+        &mut offsets,
+        &mut meta,
+        &mut desc,
+        &mut unlimited(),
+    )
+    .unwrap();
 
     assert_eq!(
         meta[0],

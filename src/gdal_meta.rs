@@ -3,6 +3,7 @@
 //! Handles band scale/offset/description/metadata items in the default domain as well as
 //! `domain="RPC"` rational polynomial coefficient items and `RPC_PIXEL_IS_AREA`.
 
+use crate::error::TiffError;
 #[allow(unused_imports)]
 use crate::prelude::*;
 
@@ -168,7 +169,8 @@ pub(crate) fn parse_gdal_metadata(
     offsets: &mut [f64],
     band_metadata: &mut [Vec<(String, String)>],
     band_descriptions: &mut [String],
-) {
+    budget: &mut usize,
+) -> Result<(), TiffError> {
     const MAX_META_ITEMS: usize = 256;
     const MAX_META_VALUE_BYTES: usize = 4096;
     let mut stored_items = 0usize;
@@ -230,15 +232,17 @@ pub(crate) fn parse_gdal_metadata(
         if name.eq_ignore_ascii_case("DESCRIPTION") {
             match sample_idx {
                 Some(idx) if idx < band_descriptions.len() => {
+                    charge(budget, val.len())?;
                     band_descriptions[idx] = val.into_owned();
                 }
                 None => {
                     const MAX_BROADCAST_DESC_BYTES: usize = 256 * 1024;
-                    let mut budget = MAX_BROADCAST_DESC_BYTES;
+                    let mut broadcast = MAX_BROADCAST_DESC_BYTES;
                     for d in band_descriptions.iter_mut() {
-                        if d.is_empty() && budget >= val.len() {
+                        if d.is_empty() && broadcast >= val.len() {
+                            charge(budget, val.len())?;
                             *d = val.to_string();
-                            budget -= val.len();
+                            broadcast -= val.len();
                         }
                     }
                 }
@@ -248,10 +252,23 @@ pub(crate) fn parse_gdal_metadata(
         } else if let Some(idx) = sample_idx
             && idx < band_metadata.len()
         {
+            charge(
+                budget,
+                core::mem::size_of::<(String, String)>() + name.len() + val.len(),
+            )?;
             band_metadata[idx].push((name.into_owned(), val.into_owned()));
             stored_items += 1;
         }
     }
+    Ok(())
+}
+
+/// Deduct `bytes` from the remaining retained-metadata `budget` before the allocation exists.
+fn charge(budget: &mut usize, bytes: usize) -> Result<(), TiffError> {
+    *budget = budget
+        .checked_sub(bytes)
+        .ok_or(TiffError::limit("max_metadata_bytes"))?;
+    Ok(())
 }
 
 #[cfg(test)]

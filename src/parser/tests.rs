@@ -1851,3 +1851,59 @@ fn index_finalization_charges_per_band_bytes() {
     let err = over.charge_index_finalization().unwrap_err();
     assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
 }
+
+fn parse_with_budget(file: &[u8], budget: usize) -> Result<CogIndex, TiffError> {
+    let mut b = crate::HeaderBuffer::new();
+    b.insert(0, file);
+    match b.parse(&ParseLimits::new(64, budget))? {
+        crate::Parse::Complete(i) => Ok(i),
+        crate::Parse::Incomplete(_) => unreachable!("whole file is resident"),
+    }
+}
+
+/// Smallest `max_metadata_bytes` under which `file` parses.
+fn min_budget(file: &[u8]) -> usize {
+    let (mut lo, mut hi) = (0usize, 1 << 20);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if parse_with_budget(file, mid).is_ok() {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+#[test]
+fn synthesized_miniswhite_palette_counts_against_metadata_budget() {
+    let build = |photometric| {
+        crate::fixture::RawTiffBuilder::new(4, 4)
+            .photometric(photometric)
+            .pixels_bytes(vec![0u8; 16])
+            .build()
+    };
+    // Identical files except that MinIsWhite synthesizes a 256-entry RGBA palette.
+    assert_eq!(min_budget(&build(0)), min_budget(&build(1)) + 256 * 4);
+}
+
+#[test]
+fn retained_gdal_metadata_items_count_against_metadata_budget() {
+    let build = |xml: &str| {
+        crate::fixture::RawTiffBuilder::new(4, 4)
+            .pixels_bytes(vec![0u8; 16])
+            .gdal_metadata(xml)
+            .build()
+    };
+    let base = min_budget(&build("<GDALMetadata></GDALMetadata>"));
+    let item = r#"<GDALMetadata><Item name="K" sample="0">VV</Item></GDALMetadata>"#;
+    let with_item = min_budget(&build(item));
+    // The tag array itself is charged to a separate budget, so the difference is the
+    // retained pair: descriptor plus both owned strings.
+    assert_eq!(
+        with_item - base,
+        core::mem::size_of::<(String, String)>() + 1 + 2
+    );
+    let err = parse_with_budget(&build(item), with_item - 1).unwrap_err();
+    assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
+}

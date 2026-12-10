@@ -619,6 +619,8 @@ struct CogParseState {
     nodata: Option<Nodata>,
     gdal_metadata_xml: Option<String>,
     color_map: Option<Vec<[u8; 4]>>,
+    /// Per-band records built (and charged) by `charge_index_finalization`.
+    bands: Option<Vec<BandInfo>>,
     /// Transform and size of the full-resolution image, scaled for each overview.
     base_transform: Option<PixelTransform>,
     base_size: (u32, u32),
@@ -645,6 +647,7 @@ impl CogParseState {
             nodata: None,
             gdal_metadata_xml: None,
             color_map: None,
+            bands: None,
             base_transform: None,
             base_size: (0, 0),
             georef: GeorefSource::None,
@@ -675,16 +678,49 @@ impl CogParseState {
         Ok(())
     }
 
-    /// Charge the per-band storage `finalize_cog_index` is about to allocate. Shared by every
-    /// traversal so the budget is accounted identically. (The raw `GDAL_METADATA` text is not
-    /// retained by the index itself; callers that return a copy, like the GTG grid parser,
-    /// charge that copy separately.)
+    /// Build the per-band records `finalize_cog_index` returns, charging their storage (the
+    /// `BandInfo` array plus every retained metadata/description string) before it exists.
+    /// Shared by every traversal so the budget is accounted identically. (The raw
+    /// `GDAL_METADATA` text is not retained by the index itself; callers that return a copy,
+    /// like the GTG grid parser, charge that copy separately.)
     fn charge_index_finalization(&mut self) -> Result<(), TiffError> {
         let n_bands = self
             .ifds
             .first()
             .map_or(0, |i| usize::from(i.layout.samples_per_pixel));
-        self.charge_meta_bytes(n_bands.saturating_mul(core::mem::size_of::<BandInfo>()))
+        self.charge_meta_bytes(n_bands.saturating_mul(core::mem::size_of::<BandInfo>()))?;
+        let mut scales = vec![1.0f64; n_bands];
+        let mut offsets = vec![0.0f64; n_bands];
+        let mut band_metadata: Vec<Vec<(String, String)>> = vec![Vec::new(); n_bands];
+        let mut band_descriptions: Vec<String> = vec![String::new(); n_bands];
+        if let Some(xml) = &self.gdal_metadata_xml {
+            let mut remaining = self.meta_limit.saturating_sub(self.total_meta_bytes);
+            let before = remaining;
+            let res = parse_gdal_metadata(
+                xml,
+                &mut scales,
+                &mut offsets,
+                &mut band_metadata,
+                &mut band_descriptions,
+                &mut remaining,
+            );
+            self.total_meta_bytes = self.total_meta_bytes.saturating_add(before - remaining);
+            res?;
+        }
+        self.bands = Some(
+            scales
+                .into_iter()
+                .zip(offsets)
+                .zip(band_metadata.into_iter().zip(band_descriptions))
+                .map(|((scale, offset), (metadata, description))| BandInfo {
+                    scale,
+                    offset,
+                    description,
+                    metadata,
+                })
+                .collect(),
+        );
+        Ok(())
     }
 }
 
@@ -1456,6 +1492,7 @@ fn finalize_single_ifd(
             _ => None,
         };
         if let Some(max_v) = max_val {
+            state.charge_meta_bytes((max_v + 1) * core::mem::size_of::<[u8; 4]>())?;
             let mut lut = Vec::with_capacity(max_v + 1);
             for i in 0..=max_v {
                 let g = (((max_v - i) * 255) / max_v) as u8;
@@ -1632,7 +1669,7 @@ fn resolve_ycbcr(
 fn finalize_cog_index(
     byte_order: ByteOrder,
     variant: TiffVariant,
-    state: CogParseState,
+    mut state: CogParseState,
 ) -> Result<CogIndex, TiffError> {
     let mut levels = state.ifds.into_iter();
     let Some(mut full_res) = levels.next() else {
@@ -1654,31 +1691,7 @@ fn finalize_cog_index(
         }
     }
 
-    let n_bands = usize::from(full_res.layout.samples_per_pixel);
-    let mut scales = vec![1.0f64; n_bands];
-    let mut offsets = vec![0.0f64; n_bands];
-    let mut band_metadata: Vec<Vec<(String, String)>> = vec![Vec::new(); n_bands];
-    let mut band_descriptions: Vec<String> = vec![String::new(); n_bands];
-    if let Some(xml) = &state.gdal_metadata_xml {
-        parse_gdal_metadata(
-            xml,
-            &mut scales,
-            &mut offsets,
-            &mut band_metadata,
-            &mut band_descriptions,
-        );
-    }
-    let bands = scales
-        .into_iter()
-        .zip(offsets)
-        .zip(band_metadata.into_iter().zip(band_descriptions))
-        .map(|((scale, offset), (metadata, description))| BandInfo {
-            scale,
-            offset,
-            description,
-            metadata,
-        })
-        .collect();
+    let bands = state.bands.take().unwrap_or_default().into_boxed_slice();
 
     Ok(CogIndex {
         byte_order,
