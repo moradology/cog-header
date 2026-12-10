@@ -873,7 +873,7 @@ struct RawIfdTags<'a> {
     samples_per_pixel: u16,
     planar_config: PlanarConfig,
     compression: Compression,
-    lerc_additional: u32,
+    lerc_additional: u64,
     predictor: Predictor,
     photometric: u16,
     ycbcr_subsampling: Option<[u16; 2]>,
@@ -1190,7 +1190,7 @@ fn decode_tag<'a>(
             match entry.read_typed_vec::<u64>(r, max_tag_bytes) {
                 Ok(vals) => {
                     if vals.len() >= 2 {
-                        raw.lerc_additional = vals[1] as u32;
+                        raw.lerc_additional = vals[1];
                     }
                 }
                 Err(f @ (Fault::Missing(_) | Fault::Error(TiffError::Truncated { .. }))) => {
@@ -1464,7 +1464,14 @@ fn full_res_transform(
     georef: RawIfdGeoref,
 ) -> Result<Option<PixelTransform>, TiffError> {
     if let Some(rk) = georef.raw_geo_keys {
-        state.geo_keys = parse_geo_keys(&rk, &georef.double_params, georef.ascii_params.as_deref());
+        let geo_keys = parse_geo_keys(&rk, &georef.double_params, georef.ascii_params.as_deref());
+        let citation_bytes = geo_keys
+            .gt_citation
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(geo_keys.pcs_citation.as_ref().map_or(0, String::len));
+        state.charge_meta_bytes(citation_bytes)?;
+        state.geo_keys = geo_keys;
     }
     if let Some(tp) = georef.tiepoint {
         state.charge_meta_bytes(tp.len().saturating_mul(core::mem::size_of::<f64>()))?;
@@ -1596,8 +1603,11 @@ fn finalize_single_ifd(
 
     // Only commit first-image-IFD metadata after mask IFDs have been skipped.
     if is_full_res {
-        if state.color_map.is_none() {
-            state.color_map = raw.color_map.take();
+        if state.color_map.is_none()
+            && let Some(lut) = raw.color_map.take()
+        {
+            state.charge_meta_bytes(lut.len().saturating_mul(core::mem::size_of::<[u8; 4]>()))?;
+            state.color_map = Some(lut);
         }
         if state.gdal_metadata_xml.is_none() {
             state.gdal_metadata_xml = raw.gdal_metadata_xml.take();

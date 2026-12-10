@@ -91,15 +91,28 @@ impl Affine2D {
         {
             return None;
         }
-        let det = self.a * self.e - self.b * self.d;
-        if !det.is_finite() || det.abs() < 1e-30 {
+        let scale = self
+            .a
+            .abs()
+            .max(self.b.abs())
+            .max(self.d.abs())
+            .max(self.e.abs());
+        if scale == 0.0 || !scale.is_finite() {
             return None;
         }
-        let inv = 1.0 / det;
-        let a = self.e * inv;
-        let b = -self.b * inv;
-        let d = -self.d * inv;
-        let e = self.a * inv;
+        let a_n = self.a / scale;
+        let b_n = self.b / scale;
+        let d_n = self.d / scale;
+        let e_n = self.e / scale;
+        let det_n = a_n * e_n - b_n * d_n;
+        if !det_n.is_finite() || det_n.abs() < 1e-12 {
+            return None;
+        }
+        let inv = 1.0 / det_n;
+        let a = (e_n * inv) / scale;
+        let b = (-b_n * inv) / scale;
+        let d = (-d_n * inv) / scale;
+        let e = (a_n * inv) / scale;
         let c = -(a * self.c + b * self.f);
         let f = -(d * self.c + e * self.f);
         if !a.is_finite()
@@ -1129,5 +1142,66 @@ impl From<Rpc> for RpcCoeffs {
     #[inline]
     fn from(rpc: Rpc) -> Self {
         rpc.coeffs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invert_handles_well_conditioned_tiny_and_huge_scales() {
+        let tiny = Affine2D {
+            a: 1e-16,
+            b: 0.0,
+            c: 10.0,
+            d: 0.0,
+            e: 1e-16,
+            f: -20.0,
+        };
+        let inv = tiny
+            .invert()
+            .expect("well-conditioned 1e-16 diagonal must invert");
+        assert!((inv.a - 1e16).abs() / 1e16 < 1e-12);
+        assert!((inv.e - 1e16).abs() / 1e16 < 1e-12);
+        assert!(tiny.same_basis(&tiny, 0.0));
+        assert!(tiny.matches_grid(&tiny, 0.0));
+
+        let huge = Affine2D {
+            a: 1e160,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: 1e160,
+            f: 0.0,
+        };
+        let inv_huge = huge
+            .invert()
+            .expect("well-conditioned 1e160 diagonal must invert");
+        assert!((inv_huge.a - 1e-160).abs() / 1e-160 < 1e-12);
+        assert!((inv_huge.e - 1e-160).abs() / 1e-160 < 1e-12);
+        assert!(huge.same_basis(&huge, 1e-12));
+
+        // Truly singular matrices must still be rejected at any scale.
+        let singular_tiny = Affine2D {
+            a: 1e-16,
+            b: 1e-16,
+            c: 0.0,
+            d: 1e-16,
+            e: 1e-16,
+            f: 0.0,
+        };
+        assert!(singular_tiny.invert().is_none());
+        assert!(!singular_tiny.same_basis(&singular_tiny, 0.0));
+
+        let zero = Affine2D {
+            a: 0.0,
+            b: 0.0,
+            c: 1.0,
+            d: 0.0,
+            e: 0.0,
+            f: 2.0,
+        };
+        assert!(zero.invert().is_none());
     }
 }

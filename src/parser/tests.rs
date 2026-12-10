@@ -1788,8 +1788,10 @@ fn with_rpc_rejects_a_singular_overview_without_partial_update() {
     v[6] = 100.0;
     v[7] = 32.0;
     v[8] = 32.0;
-    v[9] = 1e-6; // tiny pixel size: base affine invertible, extreme overview scaling is not
-    v[10] = 1e-6;
+    // Anisotropic base scales (condition number ~1e9): base affine is invertible, while extreme
+    // anisotropic overview scaling pushes the normalized determinant below the singularity cutoff.
+    v[9] = 1e-3;
+    v[10] = 1e6;
     v[11] = 100.0;
     v[12 + 2] = -1.0;
     v[32] = 1.0;
@@ -1800,9 +1802,10 @@ fn with_rpc_rejects_a_singular_overview_without_partial_update() {
     let mut base = crate::fixture::IfdBuilder::new(1, 1)
         .pixel_to_crs(None)
         .build();
-    base.width = 1;
+    base.width = u32::MAX;
+    base.height = 1;
     let mut huge = base.clone();
-    huge.width = u32::MAX;
+    huge.width = 1;
     huge.height = u32::MAX;
     let index = crate::fixture::CogIndexBuilder::new(base)
         .overview(huge)
@@ -1987,4 +1990,177 @@ fn parse_cog_exposes_raw_tiepoints_and_gcp_poly_coefficients() {
 
     let parts = idx.into_parts();
     assert_eq!(parts.tiepoints.len(), 36);
+}
+
+#[test]
+fn retained_geo_citations_count_against_metadata_budget() {
+    let span_len = 600usize;
+    let mut ascii = vec![b'A'; span_len - 1];
+    ascii.push(b'|');
+    let geokeys: [u16; 12] = [
+        1,
+        1,
+        0,
+        2,
+        GEOKEY_GT_CITATION,
+        TAG_GEO_ASCII_PARAMS,
+        span_len as u16,
+        0,
+        GEOKEY_PCS_CITATION,
+        TAG_GEO_ASCII_PARAMS,
+        span_len as u16,
+        0,
+    ];
+    let geokey_bytes: Vec<u8> = geokeys.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let tiff = crate::fixture::RawTiffBuilder::new(4, 4)
+        .pixels_bytes(vec![0u8; 16])
+        .extra_tag(
+            TAG_GEO_KEY_DIRECTORY,
+            TYPE_SHORT,
+            geokeys.len() as u32,
+            geokey_bytes,
+        )
+        .extra_tag(TAG_GEO_ASCII_PARAMS, TYPE_ASCII, ascii.len() as u32, ascii)
+        .build();
+
+    // Two retained copies of the 599-byte citation (1198 bytes) exceed a 1000-byte budget even
+    // though the source GeoAsciiParamsTag is only 600 bytes.
+    let err = parse_with_budget(&tiff, 1000).unwrap_err();
+    assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
+
+    let needed = min_budget(&tiff);
+    assert!(needed >= 2 * (span_len - 1), "needed={needed}");
+    let idx = parse_with_budget(&tiff, needed).unwrap();
+    assert_eq!(
+        idx.geo_keys().gt_citation.as_deref().map(str::len),
+        Some(span_len - 1)
+    );
+    assert_eq!(
+        idx.geo_keys().pcs_citation.as_deref().map(str::len),
+        Some(span_len - 1)
+    );
+}
+
+#[test]
+fn explicit_colormap_counts_against_metadata_budget() {
+    // Use 300 tiles so retained IFD bytes (300 * 16 = 4800) exceed parsed tag bytes (300 * 12 =
+    // 3600) by enough that total_meta_bytes (not parsed_tag_bytes) determines the minimum budget.
+    let base = crate::fixture::RawTiffBuilder::new(300, 1)
+        .tiled(1, 1)
+        .repeated_tile(vec![0u8], 300)
+        .build();
+    let with_cm = crate::fixture::RawTiffBuilder::new(300, 1)
+        .tiled(1, 1)
+        .repeated_tile(vec![0u8], 300)
+        .colormap(vec![0u16; 256 * 3])
+        .build();
+
+    let base_budget = min_budget(&base);
+    let cm_budget = min_budget(&with_cm);
+    assert_eq!(cm_budget, base_budget + 256 * 4);
+    let err = parse_with_budget(&with_cm, cm_budget - 1).unwrap_err();
+    assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
+}
+
+#[test]
+fn gcp_polynomials_on_overviews_count_against_metadata_budget() {
+    let pts: [[f64; 6]; 6] = [
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [50.0, 0.0, 0.0, 75.0, 0.0, 0.0],
+        [100.0, 0.0, 0.0, 200.0, 0.0, 0.0],
+        [0.0, 50.0, 0.0, 0.0, -75.0, 0.0],
+        [50.0, 50.0, 0.0, 75.0, -75.0, 0.0],
+        [100.0, 100.0, 0.0, 200.0, -200.0, 0.0],
+    ];
+    let one_ifd = crate::fixture::RawTiffBuilder::new(100, 100)
+        .gcps_4326(&pts)
+        .tiled(100, 100)
+        .pixels_bytes(vec![0u8; 100 * 100])
+        .build();
+    let with_ovr = crate::fixture::RawTiffBuilder::new(100, 100)
+        .gcps_4326(&pts)
+        .tiled(100, 100)
+        .pixels_bytes(vec![0u8; 100 * 100])
+        .overview(
+            crate::fixture::RawTiffBuilder::new(50, 50)
+                .tiled(50, 50)
+                .pixels_bytes(vec![0u8; 50 * 50]),
+        )
+        .build();
+
+    let base_budget = min_budget(&one_ifd);
+    let ovr_budget = min_budget(&with_ovr);
+    // Adding one single-tile overview adds one TileEntry plus one boxed GcpPoly.
+    assert_eq!(
+        ovr_budget - base_budget,
+        core::mem::size_of::<TileEntry>() + core::mem::size_of::<crate::geo::GcpPoly>()
+    );
+    let err = parse_with_budget(&with_ovr, ovr_budget - 1).unwrap_err();
+    assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
+}
+
+#[test]
+fn bigtiff_out_of_range_lerc_parameter_does_not_wrap_into_codec() {
+    let build_bigtiff_lerc = |additional: u64| -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&43u16.to_le_bytes());
+        buf.extend_from_slice(&8u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&16u64.to_le_bytes()); // first IFD offset
+
+        let num_entries: u64 = 9;
+        let ifd_size = 8 + num_entries * 20 + 8;
+        let lerc_params_offset = 16 + ifd_size;
+        let data_offset = lerc_params_offset + 16;
+
+        buf.extend_from_slice(&num_entries.to_le_bytes());
+        let mut push_entry = |tag: u16, ty: u16, count: u64, val: u64| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+        push_entry(TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2);
+        push_entry(TAG_IMAGE_LENGTH, TYPE_LONG, 1, 2);
+        push_entry(TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 8);
+        push_entry(TAG_COMPRESSION, TYPE_SHORT, 1, 34887); // LERC
+        push_entry(TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1);
+        push_entry(TAG_STRIP_OFFSETS, TYPE_LONG8, 1, data_offset);
+        push_entry(TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 2);
+        push_entry(TAG_STRIP_BYTE_COUNTS, TYPE_LONG8, 1, 4);
+        push_entry(TAG_LERC_PARAMETERS, TYPE_LONG8, 2, lerc_params_offset);
+        buf.extend_from_slice(&0u64.to_le_bytes()); // next IFD = 0
+
+        assert_eq!(buf.len() as u64, lerc_params_offset);
+        buf.extend_from_slice(&4u64.to_le_bytes()); // LERC version
+        buf.extend_from_slice(&additional.to_le_bytes());
+        assert_eq!(buf.len() as u64, data_offset);
+        buf.extend_from_slice(&[0u8; 4]);
+        buf
+    };
+
+    // Valid selectors still map to LercDeflate and LercZstd.
+    let deflate = parse_cog(&build_bigtiff_lerc(1)).unwrap();
+    assert_eq!(
+        deflate.full_res().layout().compression(),
+        Compression::LercDeflate
+    );
+    let zstd = parse_cog(&build_bigtiff_lerc(2)).unwrap();
+    assert_eq!(
+        zstd.full_res().layout().compression(),
+        Compression::LercZstd
+    );
+
+    // Out-of-range u64 values whose low 32 bits are 1 or 2 must NOT wrap into LercDeflate/Zstd.
+    let wrapped_deflate = parse_cog(&build_bigtiff_lerc((1u64 << 32) | 1)).unwrap();
+    assert_eq!(
+        wrapped_deflate.full_res().layout().compression(),
+        Compression::Lerc
+    );
+    let wrapped_zstd = parse_cog(&build_bigtiff_lerc((1u64 << 32) | 2)).unwrap();
+    assert_eq!(
+        wrapped_zstd.full_res().layout().compression(),
+        Compression::Lerc
+    );
 }

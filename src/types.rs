@@ -1125,6 +1125,12 @@ impl Ifd {
                     .saturating_mul(core::mem::size_of::<u16>()),
             )
             .saturating_add(self.layout.jpeg_tables.as_ref().map_or(0, |b| b.len()))
+            .saturating_add(
+                self.transform
+                    .as_ref()
+                    .and_then(PixelTransform::gcp_poly)
+                    .map_or(0, |_| core::mem::size_of::<crate::geo::GcpPoly>()),
+            )
     }
 }
 
