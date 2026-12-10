@@ -1581,3 +1581,58 @@ fn batch_parse_reports_needs_ranges_not_corrupt_for_out_of_line_dimensions() {
         SparseParseResult::Complete(_)
     ));
 }
+
+#[test]
+fn attach_rpc_leaves_index_untouched_when_an_overview_affine_is_singular() {
+    use crate::fixture::RawTiffBuilder;
+    let mut v = [0.0f64; 92];
+    v[2] = 32.0;
+    v[3] = 32.0;
+    v[4] = 37.75;
+    v[5] = -122.25;
+    v[6] = 100.0;
+    v[7] = 32.0;
+    v[8] = 32.0;
+    v[9] = 1e-6; // tiny pixel size: base affine invertible, extreme overview scaling is not
+    v[10] = 1e-6;
+    v[11] = 100.0;
+    v[12 + 2] = -1.0;
+    v[32] = 1.0;
+    v[52 + 1] = 1.0;
+    v[72] = 1.0;
+    let rpc_buf = RawTiffBuilder::new(4, 4)
+        .rpc(v.to_vec())
+        .pixels_bytes(vec![1u8; 16])
+        .build();
+    let rpc = *parse_cog(&rpc_buf).unwrap().rpc.expect("parsed RPC");
+    assert!(rpc.nominal_tangent_affine().is_some());
+
+    let buf = RawTiffBuilder::new(4, 4)
+        .pixels_bytes(vec![1u8; 16])
+        .build();
+    let mut index = parse_cog(&buf).unwrap();
+    let mut base = index.ifds[0].clone();
+    base.width = 1;
+    base.height = 1;
+    let mut huge = base.clone();
+    huge.width = u32::MAX;
+    huge.height = u32::MAX;
+    index.ifds = vec![base, huge].into();
+    let before: Vec<_> = index
+        .ifds
+        .iter()
+        .map(|i| (i.pixel_to_crs, i.crs_to_pixel))
+        .collect();
+
+    index.attach_rpc(rpc);
+
+    assert!(index.rpc.is_none());
+    assert_ne!(index.georef(), crate::Georef::RpcOnly);
+    assert!(index.has_unusable_rpc());
+    let after: Vec<_> = index
+        .ifds
+        .iter()
+        .map(|i| (i.pixel_to_crs, i.crs_to_pixel))
+        .collect();
+    assert_eq!(before, after);
+}

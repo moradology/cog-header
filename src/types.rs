@@ -1039,13 +1039,13 @@ impl CogIndex {
             }
             return;
         };
-        self.georef = Georef::RpcOnly;
-        self.rpc = Some(Box::new(rpc));
+        // Compute every IFD's (affine, inverse) pair up front so a singular overview affine
+        // rejects the RPC as a whole instead of leaving `georef`/`rpc`/`ifds` half-updated.
+        let mut pairs: Vec<(Affine2D, Affine2D)> = Vec::with_capacity(self.ifds.len());
         if !self.ifds.is_empty() {
             let bw = self.ifds[0].width.max(1) as f64;
             let bh = self.ifds[0].height.max(1) as f64;
-            let mut updated: Vec<IfdMeta> = self.ifds.iter().cloned().collect();
-            for ifd in &mut updated {
+            for ifd in self.ifds.iter() {
                 let scale_x = bw / (ifd.width.max(1) as f64);
                 let scale_y = bh / (ifd.height.max(1) as f64);
                 let aff = Affine2D {
@@ -1056,10 +1056,22 @@ impl CogIndex {
                     e: base_aff.e * scale_y,
                     f: base_aff.f,
                 };
-                if let Some(inv) = aff.invert() {
-                    ifd.pixel_to_crs = aff;
-                    ifd.crs_to_pixel = inv;
-                }
+                let Some(inv) = aff.invert() else {
+                    if matches!(self.georef, Georef::None { .. }) {
+                        self.georef = Georef::None { rpc_unusable: true };
+                    }
+                    return;
+                };
+                pairs.push((aff, inv));
+            }
+        }
+        self.georef = Georef::RpcOnly;
+        self.rpc = Some(Box::new(rpc));
+        if !pairs.is_empty() {
+            let mut updated: Vec<IfdMeta> = self.ifds.iter().cloned().collect();
+            for (ifd, (aff, inv)) in updated.iter_mut().zip(pairs) {
+                ifd.pixel_to_crs = aff;
+                ifd.crs_to_pixel = inv;
             }
             self.ifds = updated.into();
         }
