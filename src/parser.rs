@@ -1108,7 +1108,7 @@ fn decode_tag(
         }
         TAG_GDAL_NODATA if is_first_image_ifd => {
             state.charge_tag(entry.count, 1)?;
-            raw.nodata = Nodata::parse(entry.read_ascii(r)?);
+            raw.nodata = Nodata::parse(&entry.read_ascii(r)?);
         }
         _ => {}
     }
@@ -1552,11 +1552,6 @@ fn finalize_single_ifd(
         None
     };
     let jpeg_tables = if compression == Compression::Jpeg {
-        if let Some(ref jt) = raw.jpeg_tables
-            && jt.len() > MAX_JPEG_TABLES_BYTES
-        {
-            return Err(TiffError::limit("max_jpeg_tables_bytes"));
-        }
         raw.jpeg_tables
     } else {
         None

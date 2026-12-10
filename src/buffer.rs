@@ -111,11 +111,14 @@ impl HeaderBuffer {
 
     /// Add `bytes` read from file offset `offset`. Bytes already resident are kept (the file is
     /// assumed immutable); bytes past `u64::MAX` are dropped.
-    pub fn insert(&mut self, offset: u64, bytes: &[u8]) {
+    ///
+    /// On 32-bit targets (such as `wasm32`), returns [`TiffError::Corrupt`] instead of truncating
+    /// or panicking if coalescing adjacent chunks would span more than `isize::MAX` bytes.
+    pub fn try_insert(&mut self, offset: u64, bytes: &[u8]) -> Result<(), TiffError> {
         let max_len = usize::try_from(u64::MAX - offset).unwrap_or(usize::MAX);
         let bytes = &bytes[..bytes.len().min(max_len)];
         if bytes.is_empty() {
-            return;
+            return Ok(());
         }
         let end = offset + bytes.len() as u64;
         // Chunks [lo, hi) overlap or touch [offset, end).
@@ -125,31 +128,59 @@ impl HeaderBuffer {
         let hi = self.chunks.partition_point(|(base, _)| *base <= end);
         if lo == hi {
             self.chunks.insert(lo, (offset, bytes.to_vec()));
-            return;
+            return Ok(());
         }
         if hi - lo == 1 {
             let (base, data) = &mut self.chunks[lo];
             let chunk_end = *base + data.len() as u64;
             if end <= chunk_end && offset >= *base {
-                return; // wholly resident; existing bytes win
+                return Ok(()); // wholly resident; existing bytes win
             }
             if offset >= *base {
                 // Right-edge extension: append only the new tail.
-                data.extend_from_slice(&bytes[(chunk_end - offset) as usize..]);
-                return;
+                let skip = usize::try_from(chunk_end - offset).map_err(|_| {
+                    TiffError::corrupt("header buffer chunk span exceeds addressable memory")
+                })?;
+                let tail = &bytes[skip..];
+                if data
+                    .len()
+                    .checked_add(tail.len())
+                    .is_none_or(|n| n > isize::MAX as usize)
+                {
+                    return Err(TiffError::corrupt(
+                        "header buffer chunk span exceeds addressable memory",
+                    ));
+                }
+                data.extend_from_slice(tail);
+                return Ok(());
             }
         }
         let start = offset.min(self.chunks[lo].0);
         let (last_base, last) = &self.chunks[hi - 1];
         let merged_end = end.max(last_base + last.len() as u64);
-        let mut merged = vec![0u8; (merged_end - start) as usize];
-        let at = (offset - start) as usize;
+        let merged_len = usize::try_from(merged_end - start)
+            .ok()
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| {
+                TiffError::corrupt("header buffer chunk span exceeds addressable memory")
+            })?;
+        let at = usize::try_from(offset - start).map_err(|_| {
+            TiffError::corrupt("header buffer chunk span exceeds addressable memory")
+        })?;
+        let mut merged = vec![0u8; merged_len];
         merged[at..at + bytes.len()].copy_from_slice(bytes);
         for (base, data) in self.chunks.drain(lo..hi) {
             let at = (base - start) as usize;
             merged[at..at + data.len()].copy_from_slice(&data);
         }
         self.chunks.insert(lo, (start, merged));
+        Ok(())
+    }
+
+    /// Add `bytes` read from file offset `offset`. Bytes already resident are kept (the file is
+    /// assumed immutable); bytes past `u64::MAX` are dropped.
+    pub fn insert(&mut self, offset: u64, bytes: &[u8]) {
+        let _ = self.try_insert(offset, bytes);
     }
 
     /// Total resident bytes.

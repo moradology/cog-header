@@ -102,8 +102,6 @@ impl TileLocation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum SampleType {
-    /// Boolean (1 byte per sample, 0 or 1).
-    Bool,
     /// Unsigned 1-bit packed integer (TIFF `NBITS=1`, unpacked to `uint8` values `0`/`1`).
     Uint1,
     /// Unsigned 4-bit packed integer (TIFF `NBITS=4`, unpacked to `uint8` values `0..=15`).
@@ -168,7 +166,7 @@ impl SampleType {
     #[inline]
     pub const fn bytes_per_sample(self) -> usize {
         match self {
-            Self::Bool | Self::Uint1 | Self::Uint4 | Self::Uint8 | Self::Int8 => 1,
+            Self::Uint1 | Self::Uint4 | Self::Uint8 | Self::Int8 => 1,
             Self::Uint12 | Self::Uint16 | Self::Int16 | Self::Float16 => 2,
             Self::Uint32 | Self::Int32 | Self::Float32 | Self::CInt16 => 4,
             Self::Uint64 | Self::Int64 | Self::Float64 | Self::CInt32 | Self::CFloat32 => 8,
@@ -198,7 +196,6 @@ impl SampleType {
 impl fmt::Display for SampleType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Bool => "bool (1-bit boolean)",
             Self::Uint1 => "uint1 (1-bit unsigned integer)",
             Self::Uint4 => "uint4 (4-bit unsigned integer)",
             Self::Uint8 => "uint8 (8-bit unsigned integer)",
@@ -336,7 +333,7 @@ impl Predictor {
     ///
     /// - [`Self::None`] is valid for every sample type.
     /// - [`Self::HorizontalInt`] is valid for byte-aligned integer, floating-point and complex
-    ///   types, not for `Bool` or the packed `Uint1` / `Uint4` / `Uint12`.
+    ///   types, not for the packed `Uint1` / `Uint4` / `Uint12`.
     /// - [`Self::FloatingPoint`] is valid only for IEEE float types (real or complex).
     #[inline]
     pub const fn is_supported_for(self, sample_type: SampleType) -> bool {
@@ -344,7 +341,7 @@ impl Predictor {
             Self::None => true,
             Self::HorizontalInt => !matches!(
                 sample_type,
-                SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12 | SampleType::Bool
+                SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12
             ),
             Self::FloatingPoint => matches!(
                 sample_type,

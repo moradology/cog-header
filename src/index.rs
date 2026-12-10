@@ -70,20 +70,33 @@ pub struct Nodata {
 }
 
 impl Nodata {
-    /// Parse a tag value the way GDAL does; `None` when `raw` is empty after trimming.
-    pub(crate) fn parse(raw: String) -> Option<Self> {
+    /// Parse a tag value the way GDAL does; `None` when `raw` is empty after NUL- and
+    /// whitespace-trimming.
+    ///
+    /// Negative zero (`"-0"`, `"-00"`, ...) is preserved as [`NodataValue::Float`]`(-0.0)` so
+    /// [`Self::as_f64`] retains the sign bit and [`Self::as_u64`] returns `None`.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
         let clean = raw.split('\0').next().unwrap_or("").trim();
         if clean.is_empty() {
             return None;
         }
-        let value = if let Ok(v) = clean.parse::<i64>() {
+        let value = if let Some(rest) = clean.strip_prefix('-')
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b == b'0')
+        {
+            Some(NodataValue::Float(-0.0))
+        } else if let Ok(v) = clean.parse::<i64>() {
             Some(NodataValue::Int(v))
         } else if let Ok(v) = clean.parse::<u64>() {
             Some(NodataValue::UInt(v))
         } else {
             crate::parser::parse_gdal_nodata(clean).map(NodataValue::Float)
         };
-        Some(Self { raw, value })
+        Some(Self {
+            raw: clean.to_owned(),
+            value,
+        })
     }
 
     /// The tag text exactly as stored (NUL-trimmed and whitespace-trimmed), e.g. `"-9999"`.

@@ -9,7 +9,6 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-arbitrary = { version = "1", features = ["derive"] }
 cog-header = { path = ".." }
 
 # Keep the fuzz crate out of any parent workspace.

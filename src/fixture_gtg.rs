@@ -1,4 +1,4 @@
-//! Miniature PROJ GeoTIFF (GTG) grid writer for offline tests (#789).
+//! Miniature PROJ GeoTIFF (GTG) grid writer for offline tests.
 //!
 //! Writes little-endian classic TIFF with every IFD and tag array first and the tile data
 //! after, the layout `cdn.proj.org` grids use, so range readers fetch the header once and

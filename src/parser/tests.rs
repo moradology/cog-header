@@ -817,12 +817,23 @@ fn parse_cog_gdal_nodata_variants_and_unparseable_raw() {
         Some(NodataValue::Int(-9999))
     );
     assert_eq!(nodata("-9999").unwrap().as_f64(), Some(-9999.0));
-    // "-0" is exactly integer zero; the sign survives in the raw text.
+    // "-0" preserves IEEE-754 negative zero as Float(-0.0) so as_u64() is None and the sign survives.
     let neg_zero = nodata("-0").unwrap();
-    assert_eq!(
-        (neg_zero.value(), neg_zero.raw()),
-        (Some(NodataValue::Int(0)), "-0")
-    );
+    assert_eq!(neg_zero.raw(), "-0");
+    assert_eq!(neg_zero.value(), Some(NodataValue::Float(-0.0)));
+    assert!(neg_zero.as_f64().unwrap().is_sign_negative());
+    assert_eq!(neg_zero.as_i64(), None);
+    assert_eq!(neg_zero.as_u64(), None);
+
+    // Nodata::parse trims embedded NULs and surrounding whitespace in raw() directly.
+    let trimmed = Nodata::parse("  -9999 \0trailing").unwrap();
+    assert_eq!(trimmed.raw(), "-9999");
+    assert_eq!(trimmed.as_i64(), Some(-9999));
+    let trimmed_neg_zero = Nodata::parse("  -0 \0junk").unwrap();
+    assert_eq!(trimmed_neg_zero.raw(), "-0");
+    assert!(trimmed_neg_zero.as_f64().unwrap().is_sign_negative());
+    assert_eq!(Nodata::parse("  \0junk"), None);
+    assert_eq!(Nodata::parse("-").unwrap().value(), None);
 
     // Non-numeric text is kept verbatim with no value.
     let none = nodata("none").unwrap();
@@ -1350,7 +1361,7 @@ fn parse_cog_big_endian_classic_and_bigtiff_locate_blocks() {
 }
 
 #[test]
-fn uncompressed_ycbcr_1x1_parses_and_rejects_unsupported_subsampling_1698() {
+fn uncompressed_ycbcr_1x1_parses_and_rejects_unsupported_subsampling() {
     fn build_ycbcr_tiff(compression: u16, subsampling: Option<[u16; 2]>, pixels: &[u8]) -> Vec<u8> {
         let mut b = crate::fixture::RawTiffBuilder::new(2, 1)
             .bands(3)
@@ -1400,7 +1411,7 @@ fn uncompressed_ycbcr_1x1_parses_and_rejects_unsupported_subsampling_1698() {
 }
 
 #[test]
-fn uncompressed_ycbcr_1x1_parses_reference_black_white_and_coefficients_1698() {
+fn uncompressed_ycbcr_1x1_parses_reference_black_white_and_coefficients() {
     fn build_ycbcr_with_tags(
         pixels: &[u8],
         coeffs: Option<[(u32, u32); 3]>,
@@ -1455,7 +1466,7 @@ fn uncompressed_ycbcr_1x1_parses_reference_black_white_and_coefficients_1698() {
 }
 
 #[test]
-fn abbreviated_jpeg_tables_retained_bytes_match_metadata_budget_accounting_1698() {
+fn abbreviated_jpeg_tables_retained_bytes_match_metadata_budget_accounting() {
     let fake_tables = vec![0xABu8; 4096];
     let buf = crate::fixture::RawTiffBuilder::new(16, 16)
         .bands(4)

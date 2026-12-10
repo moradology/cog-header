@@ -1,7 +1,8 @@
 //! Geospatial leaf types: [`Affine2D`], [`PixelTransform`], GeoTIFF [`GeoKeys`], GCP polynomial
 //! fits ([`GcpPoly`], [`GcpFit`], [`fit_gcps`]), and RPC00B ([`RpcCoeffs`], [`Rpc`]).
 //!
-//! Self-contained and dependency-free; no projection math beyond affine/polynomial warps.
+//! Self-contained geospatial math; no projection engine beyond affine/polynomial warps and
+//! RPC00B tangent affines.
 
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -230,15 +231,15 @@ pub struct GeoKeys {
     pub geog_angular_units: Option<u16>,
     /// GeogEllipsoidGeoKey (2056); 7019 is GRS80, 7030 is WGS84.
     pub ellipsoid: Option<u16>,
-    /// ProjFalseOriginLongGeoKey (3084) and ProjFalseOriginLatGeoKey (3085).
+    /// ProjFalseOriginLongGeoKey (3084).
     pub false_origin_long: Option<f64>,
     /// ProjFalseOriginLatGeoKey (3085).
     pub false_origin_lat: Option<f64>,
-    /// ProjFalseOriginEastingGeoKey (3086) and ProjFalseOriginNorthingGeoKey (3087).
+    /// ProjFalseOriginEastingGeoKey (3086).
     pub false_origin_easting: Option<f64>,
     /// ProjFalseOriginNorthingGeoKey (3087).
     pub false_origin_northing: Option<f64>,
-    /// ProjCenterEastingGeoKey (3090) and ProjCenterNorthingGeoKey (3091).
+    /// ProjCenterEastingGeoKey (3090).
     pub center_easting: Option<f64>,
     /// ProjCenterNorthingGeoKey (3091).
     pub center_northing: Option<f64>,
