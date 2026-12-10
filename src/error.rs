@@ -138,6 +138,7 @@ pub enum TiffError {
 
 impl TiffError {
     /// Classify this error into a high-level [`ErrorKind`].
+    #[inline]
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {

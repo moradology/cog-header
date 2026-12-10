@@ -79,6 +79,7 @@ impl Affine2D {
     }
 
     /// Inverse transform, or `None` if any coefficient is non-finite or the matrix is singular.
+    #[inline]
     #[must_use]
     pub fn invert(&self) -> Option<Self> {
         if !self.a.is_finite()
@@ -1070,6 +1071,8 @@ impl Rpc {
     }
 
     /// Nominal full-resolution ground sample distance `(rx, ry)` in degrees per pixel.
+    #[inline]
+    #[must_use]
     pub fn deg_per_px(&self) -> (f64, f64) {
         let aff = self.tangent;
         (

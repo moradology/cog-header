@@ -5,6 +5,7 @@
 use crate::prelude::*;
 
 use core::fmt;
+use core::iter::FusedIterator;
 use core::ops::Range;
 
 use crate::error::TiffError;
@@ -446,6 +447,7 @@ impl Photometric {
     }
 
     /// TIFF tag 262 numeric code.
+    #[inline]
     pub const fn tiff_code(self) -> u16 {
         match self {
             Self::MinIsWhite => 0,
@@ -706,6 +708,7 @@ pub(crate) struct TileEntry {
 }
 
 impl TileEntry {
+    #[inline]
     fn location(self) -> Result<TileLocation, TiffError> {
         if self.len == 0 {
             return Ok(TileLocation::Sparse);
@@ -713,6 +716,17 @@ impl TileEntry {
         ByteRange::from_offset_len(self.offset, u64::from(self.len))
             .map(TileLocation::Data)
             .ok_or(TiffError::corrupt("tile byte range overflows u64"))
+    }
+
+    #[inline]
+    fn to_location(self) -> TileLocation {
+        if self.len == 0 {
+            return TileLocation::Sparse;
+        }
+        match ByteRange::from_offset_len(self.offset, u64::from(self.len)) {
+            Some(r) => TileLocation::Data(r),
+            None => TileLocation::Sparse,
+        }
     }
 }
 
@@ -788,6 +802,7 @@ impl MaskIfd {
     }
 
     /// Locate mask block `(tx, ty)`.
+    #[inline]
     pub fn tile(&self, tx: u32, ty: u32) -> Result<TileLocation, TiffError> {
         let out_of_range = || TiffError::TileOutOfRange {
             tx,
@@ -807,6 +822,16 @@ impl MaskIfd {
             .and_then(|row| row.checked_add(usize::try_from(tx).ok()?))
             .ok_or_else(out_of_range)?;
         self.tiles.get(idx).ok_or_else(out_of_range)?.location()
+    }
+
+    /// Iterate every stored mask block in row-major `(ty, tx)` order without per-tile bounds
+    /// checking.
+    #[inline]
+    pub fn tiles(
+        &self,
+    ) -> impl ExactSizeIterator<Item = TileLocation> + DoubleEndedIterator + FusedIterator + '_
+    {
+        self.tiles.iter().copied().map(TileEntry::to_location)
     }
 }
 
@@ -924,11 +949,12 @@ impl Ifd {
     /// `samples_per_pixel` resolves to that shared block; for [`PlanarConfig::Planar`] `band`
     /// selects the plane. To iterate every distinct stored block without fetching chunky tiles
     /// multiple times, loop `band` over `0..ifd.plane_count()` rather than
-    /// `0..ifd.layout().samples_per_pixel()`.
+    /// `0..ifd.layout().samples_per_pixel()`, or use [`Self::tiles`] for bulk extraction.
     ///
     /// # Errors
     ///
     /// [`TiffError::TileOutOfRange`] when `tx`, `ty` or `band` is outside the grid.
+    #[inline]
     pub fn tile(&self, tx: u32, ty: u32, band: u16) -> Result<TileLocation, TiffError> {
         let out_of_range = || TiffError::TileOutOfRange {
             tx,
@@ -946,7 +972,21 @@ impl Ifd {
         self.tiles.get(idx).ok_or_else(out_of_range)?.location()
     }
 
+    /// Iterate every stored block in table order without per-tile bounds checking.
+    ///
+    /// - [`PlanarConfig::Chunky`]: row-major `(ty, tx)` (`tiles_across * tiles_down` items).
+    /// - [`PlanarConfig::Planar`]: band-major `(band, ty, tx)`
+    ///   (`plane_count() * tiles_across * tiles_down` items).
+    #[inline]
+    pub fn tiles(
+        &self,
+    ) -> impl ExactSizeIterator<Item = TileLocation> + DoubleEndedIterator + FusedIterator + '_
+    {
+        self.tiles.iter().copied().map(TileEntry::to_location)
+    }
+
     /// Linear index into `tiles` with checked arithmetic (no bounds check).
+    #[inline]
     fn tile_index(&self, tx: u32, ty: u32, band: u16) -> Option<usize> {
         let tiles_across = usize::try_from(self.tiles_across).ok()?;
         let tiles_down = usize::try_from(self.tiles_down).ok()?;

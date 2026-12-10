@@ -2,23 +2,11 @@ use super::*;
 #[allow(unused_imports)]
 use crate::prelude::*;
 
-fn unlimited() -> usize {
-    usize::MAX
-}
-
-fn parse_gdal_scale_offset(xml: &str, scales: &mut [f64], offsets: &mut [f64]) {
-    let mut meta = vec![Vec::new(); scales.len()];
-    let mut desc = vec![String::new(); scales.len()];
-    parse_gdal_metadata(
-        xml,
-        scales,
-        offsets,
-        &mut meta,
-        &mut desc,
-        &mut unlimited(),
-        usize::MAX,
-    )
-    .unwrap();
+fn parse_bands(xml: &str, n_bands: usize) -> Vec<OwnedBand> {
+    let mut bands = vec![OwnedBand::default(); n_bands];
+    let mut budget = usize::MAX;
+    parse_gdal_metadata(xml, &mut bands, &mut budget, usize::MAX).unwrap();
+    bands
 }
 
 #[test]
@@ -30,13 +18,11 @@ fn gdal_metadata_handles_self_closing_items_and_non_default_domains() {
             <Item name="SCALE" sample="0" domain="xml:ESRI">999.0</Item>
             <Item name="SCALE" sample="1">0.0</Item>
         </GDALMetadata>"#;
-    let mut scales = [1.0f64; 2];
-    let mut offsets = [0.0f64; 2];
-    parse_gdal_scale_offset(xml, &mut scales, &mut offsets);
-    assert!((scales[0] - 0.0001).abs() < 1e-7);
-    assert!((offsets[0] + 0.2).abs() < 1e-6);
+    let bands = parse_bands(xml, 2);
+    assert!((bands[0].scale - 0.0001).abs() < 1e-7);
+    assert!((bands[0].offset + 0.2).abs() < 1e-6);
     // Zero scale on band 1 must be ignored (keep default 1.0)
-    assert_eq!(scales[1], 1.0);
+    assert_eq!(bands[1].scale, 1.0);
 }
 
 #[test]
@@ -45,21 +31,8 @@ fn oversized_gdal_metadata_name_is_skipped() {
     let xml = format!(
         r#"<GDALMetadata><Item name="{huge_name}" sample="0">x</Item><Item name="ok" sample="0">y</Item></GDALMetadata>"#
     );
-    let mut scales = [1.0f64];
-    let mut offsets = [0.0f64];
-    let mut meta = vec![Vec::new(); 1];
-    let mut desc = vec![String::new(); 1];
-    parse_gdal_metadata(
-        &xml,
-        &mut scales,
-        &mut offsets,
-        &mut meta,
-        &mut desc,
-        &mut unlimited(),
-        usize::MAX,
-    )
-    .unwrap();
-    assert_eq!(meta[0], vec![("ok".to_string(), "y".to_string())]);
+    let bands = parse_bands(&xml, 1);
+    assert_eq!(bands[0].metadata, vec![("ok".to_string(), "y".to_string())]);
 }
 
 #[test]
@@ -77,24 +50,11 @@ fn gdal_metadata_unescapes_gdal_double_escaped_values() {
   <Item name="UNITTYPE" sample="0" role="unittype">W/m² &amp;amp; K</Item>
   <Item name="DESCRIPTION" sample="0" role="description">Reflectance &amp;amp; Emissivity</Item>
 </GDALMetadata>"#;
-    let mut scales = [1.0f64];
-    let mut offsets = [0.0f64];
-    let mut meta = vec![Vec::new(); 1];
-    let mut desc = vec![String::new(); 1];
-    parse_gdal_metadata(
-        xml,
-        &mut scales,
-        &mut offsets,
-        &mut meta,
-        &mut desc,
-        &mut unlimited(),
-        usize::MAX,
-    )
-    .unwrap();
+    let bands = parse_bands(xml, 1);
 
-    assert_eq!(desc[0], "Reflectance & Emissivity");
+    assert_eq!(bands[0].description, "Reflectance & Emissivity");
     assert_eq!(
-        meta[0],
+        bands[0].metadata,
         vec![
             ("amp_lt".to_string(), "&lt;".to_string()),
             ("lit_amp".to_string(), "&amp;".to_string()),
@@ -115,23 +75,10 @@ fn gdal_metadata_unescapes_single_escaped_numeric_and_attribute_entities() {
   <Item name="num_double" sample="0">&amp;#65; &amp;#x3C; &amp;#x00B2;</Item>
   <Item name="apos_double" sample="0">a &amp;apos;b&amp;apos;</Item>
 </GDALMetadata>"#;
-    let mut scales = [1.0f64];
-    let mut offsets = [0.0f64];
-    let mut meta = vec![Vec::new(); 1];
-    let mut desc = vec![String::new(); 1];
-    parse_gdal_metadata(
-        xml,
-        &mut scales,
-        &mut offsets,
-        &mut meta,
-        &mut desc,
-        &mut unlimited(),
-        usize::MAX,
-    )
-    .unwrap();
+    let bands = parse_bands(xml, 1);
 
     assert_eq!(
-        meta[0],
+        bands[0].metadata,
         vec![
             ("k&1".to_string(), "T < 0 & x > 1".to_string()),
             ("k&amp;2".to_string(), "'a' \"b\"".to_string()),
@@ -148,23 +95,10 @@ fn gdal_metadata_malformed_entities_pass_through_safely() {
   <Item name="bad" sample="0">a & b &unknown; &#; &#x; &#999999999999; &#xD800; &#0; &amp</Item>
   <Item name="mixed" sample="0">a & b &lt; c &amp;amp; d &</Item>
 </GDALMetadata>"#;
-    let mut scales = [1.0f64];
-    let mut offsets = [0.0f64];
-    let mut meta = vec![Vec::new(); 1];
-    let mut desc = vec![String::new(); 1];
-    parse_gdal_metadata(
-        xml,
-        &mut scales,
-        &mut offsets,
-        &mut meta,
-        &mut desc,
-        &mut unlimited(),
-        usize::MAX,
-    )
-    .unwrap();
+    let bands = parse_bands(xml, 1);
 
     assert_eq!(
-        meta[0],
+        bands[0].metadata,
         vec![
             (
                 "bad".to_string(),

@@ -12,7 +12,7 @@
 //! | Parse incrementally from Range GETs | [`HeaderBuffer`], [`Parse`] |
 //! | Parse every grid of a PROJ GTG file | [`parse_grids`], [`Grid`] |
 //! | Resource limits | [`ParseLimits`] |
-//! | Levels, tiles and their bytes | [`CogIndex::levels`], [`Ifd::tile`], [`TileLocation`] |
+//! | Levels, tiles and their bytes | [`CogIndex::levels`], [`Ifd::tile`], [`Ifd::tiles`], [`TileLocation`] |
 //! | Pixel ↔ CRS | [`Ifd::transform`], [`PixelTransform`], [`GeorefSource`] |
 //! | CRS / EPSG | [`CogIndex::epsg`], [`GeoKeys`] |
 //! | Nodata, scale/offset, band metadata | [`CogIndex::nodata`], [`CogIndex::band`] |

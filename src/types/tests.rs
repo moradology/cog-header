@@ -362,3 +362,42 @@ fn plane_count_and_consuming_accessors() {
     assert!(extra.is_empty());
     assert!(jt.is_none());
 }
+
+#[test]
+fn ifd_and_mask_tiles_iterators_match_indexed_lookup() {
+    let chunky = sample_ifd(
+        PlanarConfig::Chunky,
+        3,
+        vec![100, 0, 300, 500],
+        vec![128, 0, 200, 256],
+    );
+    let got: Vec<_> = chunky.tiles().collect();
+    assert_eq!(chunky.tiles().len(), 4);
+    assert_eq!(
+        got,
+        vec![
+            data(100, 128),
+            TileLocation::Sparse,
+            data(300, 200),
+            data(500, 256),
+        ]
+    );
+    assert_eq!(chunky.tiles().next_back(), Some(data(500, 256)));
+
+    let planar = sample_ifd(
+        PlanarConfig::Planar,
+        2,
+        vec![10, 20, 30, 40, 0, 60, 70, 80],
+        vec![11, 22, 33, 44, 0, 66, 77, 88],
+    );
+    assert_eq!(planar.tiles().len(), 8);
+    let mut expected = Vec::new();
+    for band in 0..planar.plane_count() {
+        for ty in 0..2 {
+            for tx in 0..2 {
+                expected.push(planar.tile(tx, ty, band).unwrap());
+            }
+        }
+    }
+    assert_eq!(planar.tiles().collect::<Vec<_>>(), expected);
+}

@@ -4,6 +4,7 @@
 //! `domain="RPC"` rational polynomial coefficient items and `RPC_PIXEL_IS_AREA`.
 
 use crate::error::TiffError;
+use crate::index::OwnedBand;
 #[allow(unused_imports)]
 use crate::prelude::*;
 
@@ -162,13 +163,10 @@ pub(crate) fn extract_gdal_rpc_items(xml: &str) -> (Vec<(String, String)>, bool)
 }
 
 /// Lightweight zero-dep extractor for `<Item name="..." sample="0">...</Item>`
-/// inside TIFF tag 42112 (`GDAL_METADATA`).
+/// inside TIFF tag 42112 (`GDAL_METADATA`), writing directly into `bands`.
 pub(crate) fn parse_gdal_metadata(
     xml: &str,
-    scales: &mut [f64],
-    offsets: &mut [f64],
-    band_metadata: &mut [Vec<(String, String)>],
-    band_descriptions: &mut [String],
+    bands: &mut [OwnedBand],
     budget: &mut usize,
     max_limit: usize,
 ) -> Result<(), TiffError> {
@@ -198,18 +196,20 @@ pub(crate) fn parse_gdal_metadata(
                 && (!is_scale || v != 0.0)
             {
                 match sample_idx {
-                    Some(idx) if idx < scales.len() => {
+                    Some(idx) if idx < bands.len() => {
                         if is_scale {
-                            scales[idx] = v;
+                            bands[idx].scale = v;
                         } else {
-                            offsets[idx] = v;
+                            bands[idx].offset = v;
                         }
                     }
                     None => {
-                        if is_scale {
-                            scales.fill(v);
-                        } else {
-                            offsets.fill(v);
+                        for b in bands.iter_mut() {
+                            if is_scale {
+                                b.scale = v;
+                            } else {
+                                b.offset = v;
+                            }
                         }
                     }
                     _ => {}
@@ -232,17 +232,17 @@ pub(crate) fn parse_gdal_metadata(
 
         if name.eq_ignore_ascii_case("DESCRIPTION") {
             match sample_idx {
-                Some(idx) if idx < band_descriptions.len() => {
+                Some(idx) if idx < bands.len() => {
                     charge(budget, val.len(), max_limit)?;
-                    band_descriptions[idx] = val.into_owned();
+                    bands[idx].description = val.into_owned();
                 }
                 None => {
                     const MAX_BROADCAST_DESC_BYTES: usize = 256 * 1024;
                     let mut broadcast = MAX_BROADCAST_DESC_BYTES;
-                    for d in band_descriptions.iter_mut() {
-                        if d.is_empty() && broadcast >= val.len() {
+                    for b in bands.iter_mut() {
+                        if b.description.is_empty() && broadcast >= val.len() {
                             charge(budget, val.len(), max_limit)?;
-                            *d = val.to_string();
+                            b.description = val.to_string();
                             broadcast -= val.len();
                         }
                     }
@@ -251,14 +251,16 @@ pub(crate) fn parse_gdal_metadata(
             }
             stored_items += 1;
         } else if let Some(idx) = sample_idx
-            && idx < band_metadata.len()
+            && idx < bands.len()
         {
             charge(
                 budget,
                 core::mem::size_of::<(String, String)>() + name.len() + val.len(),
                 max_limit,
             )?;
-            band_metadata[idx].push((name.into_owned(), val.into_owned()));
+            bands[idx]
+                .metadata
+                .push((name.into_owned(), val.into_owned()));
             stored_items += 1;
         }
     }

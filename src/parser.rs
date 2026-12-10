@@ -1,6 +1,8 @@
 //! TIFF / BigTIFF header and IFD parsing over contiguous or sparse bytes, plus GTG multi-grid
 //! traversal ([`gtg`]).
 
+use alloc::collections::BTreeSet;
+
 use crate::buffer::{HeaderBuffer, ParseLimits};
 use crate::error::{Fault, TiffError, Unsupported};
 use crate::gdal_meta::{extract_gdal_rpc_items, parse_gdal_metadata};
@@ -31,44 +33,44 @@ fn type_size(ty: u16) -> Option<u64> {
 }
 
 #[inline(always)]
-fn is_recognized_tag(tag: u16) -> bool {
-    matches!(
-        tag,
-        TAG_NEW_SUBFILE_TYPE
-            | TAG_IMAGE_WIDTH
-            | TAG_IMAGE_LENGTH
-            | TAG_BITS_PER_SAMPLE
-            | TAG_COMPRESSION
-            | TAG_PHOTOMETRIC
-            | TAG_STRIP_OFFSETS
-            | TAG_SAMPLES_PER_PIXEL
-            | TAG_ROWS_PER_STRIP
-            | TAG_STRIP_BYTE_COUNTS
-            | TAG_PLANAR_CONFIG
-            | TAG_PREDICTOR
-            | TAG_COLOR_MAP
-            | TAG_TILE_WIDTH
-            | TAG_TILE_LENGTH
-            | TAG_TILE_OFFSETS
-            | TAG_TILE_BYTE_COUNTS
-            | TAG_EXTRA_SAMPLES
-            | TAG_SAMPLE_FORMAT
-            | TAG_JPEG_TABLES
-            | TAG_YCBCR_COEFFICIENTS
-            | TAG_YCBCR_SUBSAMPLING
-            | TAG_REFERENCE_BLACK_WHITE
-            | TAG_MODEL_PIXEL_SCALE
-            | TAG_MODEL_TIEPOINT
-            | TAG_MODEL_TRANSFORMATION
-            | TAG_GEO_KEY_DIRECTORY
-            | TAG_GEO_DOUBLE_PARAMS
-            | TAG_GEO_ASCII_PARAMS
-            | TAG_GDAL_METADATA
-            | TAG_GDAL_NODATA
-            | TAG_LERC_PARAMETERS
-            | TAG_RPC_COEFFICIENT
-            | TAG_SUB_IFDS
-    )
+fn recognized_tag_bit(tag: u16) -> Option<u32> {
+    Some(match tag {
+        TAG_NEW_SUBFILE_TYPE => 0,
+        TAG_IMAGE_WIDTH => 1,
+        TAG_IMAGE_LENGTH => 2,
+        TAG_BITS_PER_SAMPLE => 3,
+        TAG_COMPRESSION => 4,
+        TAG_PHOTOMETRIC => 5,
+        TAG_STRIP_OFFSETS => 6,
+        TAG_SAMPLES_PER_PIXEL => 7,
+        TAG_ROWS_PER_STRIP => 8,
+        TAG_STRIP_BYTE_COUNTS => 9,
+        TAG_PLANAR_CONFIG => 10,
+        TAG_PREDICTOR => 11,
+        TAG_COLOR_MAP => 12,
+        TAG_TILE_WIDTH => 13,
+        TAG_TILE_LENGTH => 14,
+        TAG_TILE_OFFSETS => 15,
+        TAG_TILE_BYTE_COUNTS => 16,
+        TAG_SUB_IFDS => 17,
+        TAG_EXTRA_SAMPLES => 18,
+        TAG_SAMPLE_FORMAT => 19,
+        TAG_JPEG_TABLES => 20,
+        TAG_YCBCR_COEFFICIENTS => 21,
+        TAG_YCBCR_SUBSAMPLING => 22,
+        TAG_REFERENCE_BLACK_WHITE => 23,
+        TAG_MODEL_PIXEL_SCALE => 24,
+        TAG_MODEL_TIEPOINT => 25,
+        TAG_MODEL_TRANSFORMATION => 26,
+        TAG_GEO_KEY_DIRECTORY => 27,
+        TAG_GEO_DOUBLE_PARAMS => 28,
+        TAG_GEO_ASCII_PARAMS => 29,
+        TAG_GDAL_METADATA => 30,
+        TAG_GDAL_NODATA => 31,
+        TAG_LERC_PARAMETERS => 32,
+        TAG_RPC_COEFFICIENT => 33,
+        _ => return None,
+    })
 }
 
 /// Where the parser reads bytes from.
@@ -294,6 +296,60 @@ impl TiffScalar for f64 {
     }
 }
 
+/// Validated raw wire bytes of a TIFF integer array (`SHORT` / `LONG` / `IFD` / `LONG8` /
+/// `IFD8`), allowing block tables to be decoded directly into `Box<[TileEntry]>` without
+/// intermediate offset/count heap allocations.
+#[derive(Clone, Copy)]
+struct RawIntArray<'a> {
+    tag: u16,
+    ty: u16,
+    count: u64,
+    bytes: &'a [u8],
+}
+
+impl RawIntArray<'_> {
+    #[inline]
+    fn decode_u64(&self, bo: ByteOrder, i: usize) -> u64 {
+        match self.ty {
+            TYPE_SHORT => {
+                let s = &self.bytes[i * 2..i * 2 + 2];
+                let arr = [s[0], s[1]];
+                match bo {
+                    ByteOrder::Little => u16::from_le_bytes(arr) as u64,
+                    ByteOrder::Big => u16::from_be_bytes(arr) as u64,
+                }
+            }
+            TYPE_LONG | TYPE_IFD => {
+                let s = &self.bytes[i * 4..i * 4 + 4];
+                let arr = [s[0], s[1], s[2], s[3]];
+                match bo {
+                    ByteOrder::Little => u32::from_le_bytes(arr) as u64,
+                    ByteOrder::Big => u32::from_be_bytes(arr) as u64,
+                }
+            }
+            TYPE_LONG8 | TYPE_IFD8 => {
+                let s = &self.bytes[i * 8..i * 8 + 8];
+                let arr = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]];
+                match bo {
+                    ByteOrder::Little => u64::from_le_bytes(arr),
+                    ByteOrder::Big => u64::from_be_bytes(arr),
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    fn decode_u32(&self, bo: ByteOrder, i: usize) -> Result<u32, TiffError> {
+        let v = self.decode_u64(bo, i);
+        u32::try_from(v).map_err(|_| TiffError::Corrupt {
+            what: "tile byte count exceeds u32",
+            tag: Some(self.tag),
+            ifd_offset: None,
+        })
+    }
+}
+
 struct TagEntry {
     tag: u16,
     ty: u16,
@@ -313,6 +369,34 @@ impl TagEntry {
             TYPE_LONG8 | TYPE_IFD8 => r.u64_at(self.value_offset),
             _ => Err(TiffError::corrupt("unexpected scalar integer tag type").into()),
         }
+    }
+
+    fn read_int_array<'a, T: TiffScalar>(
+        &self,
+        r: &Reader<'a>,
+        max_tag_array_bytes: u64,
+    ) -> Result<RawIntArray<'a>, Fault> {
+        let wire_sz = T::wire_size(self.ty)?;
+        let wire_bytes = self.count.saturating_mul(wire_sz);
+        if self.count.checked_mul(wire_sz).is_none() || wire_bytes > max_tag_array_bytes {
+            return Err(
+                TiffError::limit("max_tag_array_bytes", wire_bytes, max_tag_array_bytes).into(),
+            );
+        }
+        let out_elem_sz = core::mem::size_of::<T>() as u64;
+        let out_bytes = self.count.saturating_mul(out_elem_sz);
+        if self.count.checked_mul(out_elem_sz).is_none() || out_bytes > max_tag_array_bytes {
+            return Err(
+                TiffError::limit("max_tag_array_bytes", out_bytes, max_tag_array_bytes).into(),
+            );
+        }
+        let bytes = r.need(self.value_offset, wire_bytes)?;
+        Ok(RawIntArray {
+            tag: self.tag,
+            ty: self.ty,
+            count: self.count,
+            bytes,
+        })
     }
 
     fn read_typed_vec<T: TiffScalar>(
@@ -753,38 +837,15 @@ impl CogParseState {
             .first()
             .map_or(0, |i| usize::from(i.layout.samples_per_pixel));
         self.charge_meta_bytes(n_bands.saturating_mul(core::mem::size_of::<OwnedBand>()))?;
-        let mut scales = vec![1.0f64; n_bands];
-        let mut offsets = vec![0.0f64; n_bands];
-        let mut band_metadata: Vec<Vec<(String, String)>> = vec![Vec::new(); n_bands];
-        let mut band_descriptions: Vec<String> = vec![String::new(); n_bands];
+        let mut bands = vec![OwnedBand::default(); n_bands];
         if let Some(xml) = &self.gdal_metadata_xml {
             let mut remaining = self.meta_limit.saturating_sub(self.total_meta_bytes);
             let before = remaining;
-            let res = parse_gdal_metadata(
-                xml,
-                &mut scales,
-                &mut offsets,
-                &mut band_metadata,
-                &mut band_descriptions,
-                &mut remaining,
-                self.meta_limit,
-            );
+            let res = parse_gdal_metadata(xml, &mut bands, &mut remaining, self.meta_limit);
             self.total_meta_bytes = self.total_meta_bytes.saturating_add(before - remaining);
             res?;
         }
-        self.bands = Some(
-            scales
-                .into_iter()
-                .zip(offsets)
-                .zip(band_metadata.into_iter().zip(band_descriptions))
-                .map(|((scale, offset), (metadata, description))| OwnedBand {
-                    scale,
-                    offset,
-                    description,
-                    metadata,
-                })
-                .collect(),
-        );
+        self.bands = Some(bands);
         Ok(())
     }
 }
@@ -802,7 +863,7 @@ struct RawIfdGeoref {
 }
 
 /// All raw tag values decoded from a single IFD before validation and layout resolution.
-struct RawIfdTags {
+struct RawIfdTags<'a> {
     rpc_tag_doubles: Option<Vec<f64>>,
     subfile_type: u32,
     width: u32,
@@ -823,10 +884,10 @@ struct RawIfdTags {
     jpeg_tables: Option<Box<[u8]>>,
     bits_per_sample: Option<Vec<u16>>,
     sample_format: Option<Vec<u16>>,
-    tile_offsets: Option<Box<[u64]>>,
-    tile_byte_counts: Option<Box<[u32]>>,
-    strip_offsets: Option<Box<[u64]>>,
-    strip_byte_counts: Option<Box<[u32]>>,
+    tile_offsets: Option<RawIntArray<'a>>,
+    tile_byte_counts: Option<RawIntArray<'a>>,
+    strip_offsets: Option<RawIntArray<'a>>,
+    strip_byte_counts: Option<RawIntArray<'a>>,
     rows_per_strip: u32,
     georef: RawIfdGeoref,
     color_map: Option<Vec<[u8; 4]>>,
@@ -834,7 +895,7 @@ struct RawIfdTags {
     nodata: Option<Nodata>,
 }
 
-impl Default for RawIfdTags {
+impl Default for RawIfdTags<'_> {
     fn default() -> Self {
         Self {
             rpc_tag_doubles: None,
@@ -967,25 +1028,26 @@ fn to_u16(v: u64) -> Result<u16, TiffError> {
 
 /// Decode every entry of one IFD. Out-of-line values that are not resident are appended to
 /// `missing` (the tag keeps its default) so one pass reports every knowable range.
-fn decode_ifd_tags(
-    r: &Reader<'_>,
+fn decode_ifd_tags<'a>(
+    r: &Reader<'a>,
     entries: &[TagEntry],
     state: &mut CogParseState,
     is_first_image_ifd: bool,
     ifd_offset: u64,
     missing: &mut Vec<ByteRange>,
-) -> Result<RawIfdTags, TiffError> {
+) -> Result<RawIfdTags<'a>, TiffError> {
     let mut raw = RawIfdTags::default();
     // Reject duplicate array/metadata tags within the same IFD (disallowed by TIFF 6.0 §2,
     // prevents transient CPU & allocation amplification from repeated value_offset=0 reads).
-    let mut seen_tags: Vec<u16> = Vec::with_capacity(entries.len().min(32));
+    let mut seen_tags_mask: u64 = 0;
     for entry in entries {
-        if is_recognized_tag(entry.tag) {
-            if seen_tags.contains(&entry.tag) {
+        if let Some(bit) = recognized_tag_bit(entry.tag) {
+            let mask = 1u64 << bit;
+            if (seen_tags_mask & mask) != 0 {
                 return Err(TiffError::corrupt("duplicate TIFF tag in IFD")
                     .in_ifd(Some(entry.tag), ifd_offset));
             }
-            seen_tags.push(entry.tag);
+            seen_tags_mask |= mask;
         }
         match decode_tag(r, entry, state, &mut raw, is_first_image_ifd) {
             Ok(()) => {}
@@ -996,11 +1058,11 @@ fn decode_ifd_tags(
     Ok(raw)
 }
 
-fn decode_tag(
-    r: &Reader<'_>,
+fn decode_tag<'a>(
+    r: &Reader<'a>,
     entry: &TagEntry,
     state: &mut CogParseState,
-    raw: &mut RawIfdTags,
+    raw: &mut RawIfdTags<'a>,
     is_first_image_ifd: bool,
 ) -> Result<(), Fault> {
     let max_tag_bytes = state.max_tag_array_bytes;
@@ -1063,11 +1125,7 @@ fn decode_tag(
         }
         TAG_STRIP_OFFSETS => {
             state.charge_tag(entry.count, 8)?;
-            raw.strip_offsets = Some(
-                entry
-                    .read_typed_vec::<u64>(r, max_tag_bytes)?
-                    .into_boxed_slice(),
-            );
+            raw.strip_offsets = Some(entry.read_int_array::<u64>(r, max_tag_bytes)?);
         }
         TAG_SAMPLES_PER_PIXEL => {
             raw.samples_per_pixel = to_u16(entry.read_u64_scalar(r)?)?;
@@ -1077,11 +1135,7 @@ fn decode_tag(
         }
         TAG_STRIP_BYTE_COUNTS => {
             state.charge_tag(entry.count, 4)?;
-            raw.strip_byte_counts = Some(
-                entry
-                    .read_typed_vec::<u32>(r, max_tag_bytes)?
-                    .into_boxed_slice(),
-            );
+            raw.strip_byte_counts = Some(entry.read_int_array::<u32>(r, max_tag_bytes)?);
         }
         TAG_PLANAR_CONFIG => {
             raw.planar_config = match entry.read_u64_scalar(r)? {
@@ -1102,19 +1156,11 @@ fn decode_tag(
         TAG_TILE_LENGTH => raw.tile_height = to_u32(entry.read_u64_scalar(r)?)?,
         TAG_TILE_OFFSETS => {
             state.charge_tag(entry.count, 8)?;
-            raw.tile_offsets = Some(
-                entry
-                    .read_typed_vec::<u64>(r, max_tag_bytes)?
-                    .into_boxed_slice(),
-            );
+            raw.tile_offsets = Some(entry.read_int_array::<u64>(r, max_tag_bytes)?);
         }
         TAG_TILE_BYTE_COUNTS => {
             state.charge_tag(entry.count, 4)?;
-            raw.tile_byte_counts = Some(
-                entry
-                    .read_typed_vec::<u32>(r, max_tag_bytes)?
-                    .into_boxed_slice(),
-            );
+            raw.tile_byte_counts = Some(entry.read_int_array::<u32>(r, max_tag_bytes)?);
         }
         TAG_EXTRA_SAMPLES => {
             state.charge_tag(entry.count, 2)?;
@@ -1203,16 +1249,16 @@ fn decode_tag(
     Ok(())
 }
 
-struct RawBlockTables {
+struct RawBlockTables<'a> {
     width: u32,
     height: u32,
     tile_width: u32,
     tile_height: u32,
     rows_per_strip: u32,
-    tile_offsets: Option<Box<[u64]>>,
-    tile_byte_counts: Option<Box<[u32]>>,
-    strip_offsets: Option<Box<[u64]>>,
-    strip_byte_counts: Option<Box<[u32]>>,
+    tile_offsets: Option<RawIntArray<'a>>,
+    tile_byte_counts: Option<RawIntArray<'a>>,
+    strip_offsets: Option<RawIntArray<'a>>,
+    strip_byte_counts: Option<RawIntArray<'a>>,
 }
 
 struct ResolvedBlockTable {
@@ -1225,9 +1271,11 @@ struct ResolvedBlockTable {
 }
 
 /// Pick the tile or strip table (tiles win when `TileWidth`/`TileLength` are set), check it
-/// covers the grid, and zip offsets with byte counts. `Ok(None)`: no complete table.
+/// covers the grid, and decode offsets + byte counts directly into `Box<[TileEntry]>`.
+/// `Ok(None)`: no complete table.
 fn resolve_ifd_block_table(
-    raw: RawBlockTables,
+    raw: RawBlockTables<'_>,
+    bo: ByteOrder,
     planes: u64,
     short_err: &'static str,
 ) -> Result<Option<ResolvedBlockTable>, TiffError> {
@@ -1265,33 +1313,32 @@ fn resolve_ifd_block_table(
         .checked_mul(tiles_down as u64)
         .and_then(|n| n.checked_mul(planes))
         .ok_or(TiffError::corrupt("tile grid count overflow"))?;
-    if (offsets.len() as u64) < expected || (byte_counts.len() as u64) < expected {
+    if offsets.count < expected || byte_counts.count < expected {
         return Err(TiffError::corrupt(short_err));
     }
-    let tiles = offsets
-        .iter()
-        .zip(byte_counts.iter())
-        .take(expected as usize)
-        .map(|(&offset, &len)| {
-            if len > 0 && offset.checked_add(u64::from(len)).is_none() {
-                return Err(TiffError::corrupt("tile byte range overflows u64"));
-            }
-            Ok(TileEntry { offset, len })
-        })
-        .collect::<Result<Box<[TileEntry]>, TiffError>>()?;
+    let count = expected as usize;
+    let mut tiles = Vec::with_capacity(count);
+    for i in 0..count {
+        let offset = offsets.decode_u64(bo, i);
+        let len = byte_counts.decode_u32(bo, i)?;
+        if len > 0 && offset.checked_add(u64::from(len)).is_none() {
+            return Err(TiffError::corrupt("tile byte range overflows u64"));
+        }
+        tiles.push(TileEntry { offset, len });
+    }
     Ok(Some(ResolvedBlockTable {
         block_width,
         block_height,
         tiles_across,
         tiles_down,
         chunking,
-        tiles,
+        tiles: tiles.into_boxed_slice(),
     }))
 }
 
-impl RawIfdTags {
+impl<'a> RawIfdTags<'a> {
     /// Move the block-table fields out for [`resolve_ifd_block_table`].
-    fn take_block_tables(&mut self) -> RawBlockTables {
+    fn take_block_tables(&mut self) -> RawBlockTables<'a> {
         RawBlockTables {
             width: self.width,
             height: self.height,
@@ -1309,7 +1356,8 @@ impl RawIfdTags {
 /// Capture internal transparency mask IFDs (bit 2 of `NewSubfileType == 4`),
 /// supporting both tiled and stripped mask IFDs.
 fn try_build_mask_ifd(
-    mut raw: RawIfdTags,
+    mut raw: RawIfdTags<'_>,
+    byte_order: ByteOrder,
     ifd_offset: u64,
     state: &mut CogParseState,
 ) -> Result<Option<MaskIfd>, TiffError> {
@@ -1336,6 +1384,7 @@ fn try_build_mask_ifd(
 
     let Some(table) = resolve_ifd_block_table(
         raw.take_block_tables(),
+        byte_order,
         1,
         "mask IFD block table shorter than its block grid",
     )?
@@ -1501,7 +1550,7 @@ fn full_res_transform(
 }
 
 /// Validated RPC from tag 50844, falling back to the `GDAL_METADATA` `RPC` domain.
-fn resolve_rpc(raw: &RawIfdTags, xml: Option<&str>) -> RpcState {
+fn resolve_rpc(raw: &RawIfdTags<'_>, xml: Option<&str>) -> RpcState {
     let (xml_items, pixel_is_area) = xml.map(extract_gdal_rpc_items).unwrap_or_default();
     if !raw.georef.rpc_present && xml_items.is_empty() {
         return RpcState::Absent;
@@ -1526,12 +1575,12 @@ fn resolve_rpc(raw: &RawIfdTags, xml: Option<&str>) -> RpcState {
 fn finalize_single_ifd(
     byte_order: ByteOrder,
     ifd_offset: u64,
-    mut raw: RawIfdTags,
+    mut raw: RawIfdTags<'_>,
     state: &mut CogParseState,
 ) -> Result<(), TiffError> {
     // Capture internal transparency mask IFDs (bit 2 of NewSubfileType == 4).
     if (raw.subfile_type & 4) != 0 {
-        if let Some(mask) = try_build_mask_ifd(raw, ifd_offset, state)? {
+        if let Some(mask) = try_build_mask_ifd(raw, byte_order, ifd_offset, state)? {
             state.mask_ifds.push(mask);
         }
         return Ok(());
@@ -1625,6 +1674,7 @@ fn finalize_single_ifd(
     };
     let table = resolve_ifd_block_table(
         raw.take_block_tables(),
+        byte_order,
         planes,
         "truncated tile/strip offset or byte-count table",
     )?
@@ -1702,7 +1752,7 @@ fn finalize_single_ifd(
 /// chunky >=3-band samples with a byte-oriented codec are modelled; anything else, or malformed
 /// coefficient / reference tags, is rejected rather than served as wrong pixels.
 fn resolve_ycbcr(
-    raw: &RawIfdTags,
+    raw: &RawIfdTags<'_>,
     compression: Compression,
     sample_type: SampleType,
 ) -> Result<Option<YCbCrParams>, TiffError> {
@@ -1845,8 +1895,8 @@ fn parse_inner(
     let reader = header.reader;
 
     let mut state = CogParseState::new(limits);
-    // Guard against cyclic IFD chains and runaway IFD counts.
-    let mut visited_ifds: Vec<u64> = Vec::with_capacity(16);
+    // Guard against cyclic IFD chains and runaway IFD counts (O(log N) lookup).
+    let mut visited_ifds: BTreeSet<u64> = BTreeSet::new();
     let mut next_ifd = header.first_ifd;
     let mut missing: Vec<ByteRange> = Vec::new();
     let mut is_first_image_ifd = true;
@@ -1862,7 +1912,7 @@ fn parse_inner(
                 limits.max_ifds as u64,
             ));
         }
-        visited_ifds.push(next_ifd);
+        visited_ifds.insert(next_ifd);
         let ifd_offset = next_ifd;
         let (entries, following) =
             match parse_ifd_entries(&reader, ifd_offset, is_bigtiff, limits.max_ifd_entries) {

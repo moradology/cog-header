@@ -8,6 +8,8 @@
 #[allow(unused_imports)]
 use crate::prelude::*;
 
+use alloc::collections::BTreeSet;
+
 use super::{
     Backing, CogParseState, decode_ifd_tags, finalize_cog_index, finalize_single_ifd,
     parse_ifd_entries, parse_tiff_header,
@@ -88,7 +90,7 @@ pub fn parse_grids(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<Grid>, Tiff
     let reader = header.reader;
     let mut missing = Vec::new();
     let mut out: Vec<Grid> = Vec::new();
-    let mut visited: Vec<u64> = Vec::new();
+    let mut visited: BTreeSet<u64> = BTreeSet::new();
     // One budget for the whole traversal: carried from grid to grid.
     let mut parsed_tag_bytes = 0usize;
     let mut total_meta_bytes = 0usize;
@@ -108,7 +110,7 @@ pub fn parse_grids(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<Grid>, Tiff
                 limits.max_ifds as u64,
             ));
         }
-        visited.push(offset);
+        visited.insert(offset);
         let (entries, next) =
             parse_ifd_entries(&reader, offset, is_bigtiff, limits.max_ifd_entries)
                 .map_err(|f| f.at(None, offset).into_error())?;
