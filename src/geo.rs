@@ -29,6 +29,16 @@ pub struct Affine2D {
 }
 
 impl Affine2D {
+    /// Identity affine transform: `(col, row) -> (col, row)`.
+    pub const IDENTITY: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 0.0,
+        e: 1.0,
+        f: 0.0,
+    };
+
     /// Construct an [`Affine2D`] from a GDAL 6-element geotransform
     /// `[origin_x, pixel_w, row_rot, origin_y, col_rot, pixel_h]`.
     ///
@@ -37,6 +47,7 @@ impl Affine2D {
     /// - `x = pixel_w * col + row_rot * row + origin_x`
     /// - `y = col_rot * col + pixel_h * row + origin_y`
     #[inline(always)]
+    #[must_use]
     pub const fn from_gdal(gt: [f64; 6]) -> Self {
         Self {
             a: gt[1],
@@ -52,12 +63,14 @@ impl Affine2D {
     /// `[origin_x, pixel_w, row_rot, origin_y, col_rot, pixel_h]` (`[c, a, b, f, d, e]`,
     /// pixel-corner convention).
     #[inline(always)]
+    #[must_use]
     pub const fn to_gdal(&self) -> [f64; 6] {
         [self.c, self.a, self.b, self.f, self.d, self.e]
     }
 
     /// Apply the transform to pixel `(col, row)`, returning `(x, y)`.
     #[inline(always)]
+    #[must_use]
     pub fn forward(&self, col: f64, row: f64) -> (f64, f64) {
         (
             self.a * col + self.b * row + self.c,
@@ -66,6 +79,7 @@ impl Affine2D {
     }
 
     /// Inverse transform, or `None` if any coefficient is non-finite or the matrix is singular.
+    #[must_use]
     pub fn invert(&self) -> Option<Self> {
         if !self.a.is_finite()
             || !self.b.is_finite()
@@ -396,6 +410,65 @@ impl GcpPoly {
         self.order
     }
 
+    /// Forward pixel-column normalization `(mean, scale)`: `u = (col - mean) / scale`.
+    #[inline]
+    #[must_use]
+    pub fn col_normalization(&self) -> (f64, f64) {
+        (self.u_mean, self.u_scale)
+    }
+
+    /// Forward pixel-row normalization `(mean, scale)`: `v = (row - mean) / scale`.
+    #[inline]
+    #[must_use]
+    pub fn row_normalization(&self) -> (f64, f64) {
+        (self.v_mean, self.v_scale)
+    }
+
+    /// Inverse CRS-`x` normalization `(mean, scale)`: `xn = (x - mean) / scale`.
+    #[inline]
+    #[must_use]
+    pub fn x_normalization(&self) -> (f64, f64) {
+        (self.x_mean, self.x_scale)
+    }
+
+    /// Inverse CRS-`y` normalization `(mean, scale)`: `yn = (y - mean) / scale`.
+    #[inline]
+    #[must_use]
+    pub fn y_normalization(&self) -> (f64, f64) {
+        (self.y_mean, self.y_scale)
+    }
+
+    /// Forward CRS `x` polynomial coefficients in the monomial basis
+    /// `[1, u, v, u^2, u*v, v^2, u^3, u^2*v, u*v^2, v^3]` (indices `6..10` are `0.0` for
+    /// [`PolyOrder::Quadratic`]).
+    #[inline]
+    #[must_use]
+    pub fn forward_x_coeffs(&self) -> &[f64; 10] {
+        &self.fwd_x
+    }
+
+    /// Forward CRS `y` polynomial coefficients in the same monomial basis as
+    /// [`Self::forward_x_coeffs`].
+    #[inline]
+    #[must_use]
+    pub fn forward_y_coeffs(&self) -> &[f64; 10] {
+        &self.fwd_y
+    }
+
+    /// Inverse pixel-column polynomial coefficients in the normalized `(xn, yn)` monomial basis.
+    #[inline]
+    #[must_use]
+    pub fn inverse_col_coeffs(&self) -> &[f64; 10] {
+        &self.inv_c
+    }
+
+    /// Inverse pixel-row polynomial coefficients in the normalized `(xn, yn)` monomial basis.
+    #[inline]
+    #[must_use]
+    pub fn inverse_row_coeffs(&self) -> &[f64; 10] {
+        &self.inv_r
+    }
+
     /// Evaluate forward: pixel `(col, row)` -> CRS `(x, y)`.
     #[inline]
     pub fn to_crs(&self, col: f64, row: f64) -> (f64, f64) {
@@ -670,6 +743,8 @@ pub struct PixelTransform {
 
 impl PixelTransform {
     /// Wrap an affine, or `None` when it is singular or non-finite.
+    #[inline]
+    #[must_use]
     pub fn from_affine(affine: Affine2D) -> Option<Self> {
         let inverse = affine.invert()?;
         Some(Self {
@@ -682,14 +757,29 @@ impl PixelTransform {
     /// The affine part. Exact unless [`Self::gcp_poly`] is `Some`, in which case it is the
     /// best-fit order-1 approximation (fine for resolution and overview selection).
     #[inline]
+    #[must_use]
     pub fn affine(&self) -> Affine2D {
         self.affine
+    }
+
+    /// Precomputed inverse of [`Self::affine`], mapping CRS `(x, y)` -> pixel `(col, row)`.
+    #[inline]
+    #[must_use]
+    pub fn inverse(&self) -> Affine2D {
+        self.inverse
     }
 
     /// Nonlinear GCP warp used by [`Self::to_crs`] / [`Self::to_pixel`], if any.
     #[inline]
     pub fn gcp_poly(&self) -> Option<&GcpPoly> {
         self.poly.as_deref()
+    }
+
+    /// Consume the transform, returning its owned [`GcpPoly`] warp if any.
+    #[inline]
+    #[must_use]
+    pub fn into_gcp_poly(self) -> Option<GcpPoly> {
+        self.poly.map(|p| *p)
     }
 
     /// Pixel `(col, row)` -> CRS `(x, y)`.
@@ -741,9 +831,20 @@ impl PixelTransform {
 
 /// RPC00B rational polynomial camera model coefficients (GeoTIFF Tag 50844 / GDAL `RPC` domain / `.RPB`).
 ///
-/// Plain, unvalidated data; [`Rpc::new`] validates it. Maps WGS84 geodetic coordinates `(lon_deg, lat_deg, height_m)` (EPSG:4979) to IFD-0
-/// image coordinates `(samp, line)` where `(0.0, 0.0)` is the center of the top-left pixel
-/// `(0, 0)` unless `pixel_is_area` is `true` (GDAL `RPC_PIXEL_IS_AREA=YES`).
+/// Plain, unvalidated data; [`Rpc::new`] validates it.
+///
+/// # Coordinate convention
+///
+/// Field declarations follow the GeoTIFF Tag 50844 / RPC00B specification order (`line_off`
+/// before `samp_off`, `lat_off` before `long_off`), where `line` is the image row (`y`) and
+/// `samp` is the image column (`x`).
+///
+/// By contrast, [`Rpc::tangent_affine`] uses GDAL's `(x, y)` order: it maps full-resolution
+/// pixel-corner `(col, row)` (= `(samp, line)`) to WGS84 `(lon_deg, lat_deg)` (longitude first,
+/// latitude second).
+///
+/// Unless `pixel_is_area` is `true` (GDAL `RPC_PIXEL_IS_AREA=YES`), `(0.0, 0.0)` in RPC image
+/// coordinates is the centre of the top-left pixel `(0, 0)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RpcCoeffs {
     /// `ERR_BIAS`: RMS bias error in metres (`-1.0` when unknown).
@@ -910,9 +1011,17 @@ impl Rpc {
     }
 
     /// Invertible 1st-order tangent affine mapping full-resolution pixel-corner `(col, row)` to
-    /// `(lon, lat)` degrees around the model origin; an approximation for resolution and
-    /// overview selection, not for orthorectification.
+    /// WGS84 `(lon_deg, lat_deg)` (longitude = `x`, latitude = `y`) around `(long_off, lat_off,
+    /// height_off)`.
+    ///
+    /// Note the axis order difference from [`RpcCoeffs`]: `RpcCoeffs` stores `line_off` before
+    /// `samp_off` and `lat_off` before `long_off` (following Tag 50844), whereas
+    /// `tangent_affine().forward(col, row)` takes `(col, row)` and returns `(lon_deg, lat_deg)`.
+    ///
+    /// This is a linear approximation suitable for resolution and overview selection, not for
+    /// orthorectification.
     #[inline]
+    #[must_use]
     pub fn tangent_affine(&self) -> Affine2D {
         self.tangent
     }

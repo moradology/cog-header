@@ -1648,7 +1648,7 @@ fn header_buffer_reports_ranges_for_out_of_line_dimensions_not_corrupt() {
             // A scalar read fetches only the first value.
             assert_eq!(
                 r,
-                vec![ByteRange::new(u64::from(tail), u64::from(tail) + 4).unwrap()]
+                vec![ByteRange::from_start_end(u64::from(tail), u64::from(tail) + 4).unwrap()]
             );
         }
         other => panic!("expected Incomplete, got {other:?}"),
@@ -1666,7 +1666,7 @@ fn header_buffer_never_reports_truncated_and_honours_limits() {
     let mut buf = HeaderBuffer::new();
     assert_eq!(
         buf.parse(&ParseLimits::default()).unwrap(),
-        Parse::Incomplete(vec![ByteRange::new(0, 8).unwrap()])
+        Parse::Incomplete(vec![ByteRange::from_start_end(0, 8).unwrap()])
     );
     buf.insert(0, &tiff);
     let err = buf.parse(&ParseLimits::new(0, 1 << 20)).unwrap_err();
@@ -1848,7 +1848,7 @@ fn index_finalization_charges_per_band_bytes() {
         bo: ByteOrder::Little,
     };
     let (entries, _) = parse_ifd_entries(&reader, 8, false).unwrap();
-    let need = 3 * core::mem::size_of::<BandInfo>();
+    let need = 3 * core::mem::size_of::<OwnedBand>();
     let limits = ParseLimits::default();
 
     let mut exact = CogParseState::new(&limits);
@@ -1864,12 +1864,7 @@ fn index_finalization_charges_per_band_bytes() {
 }
 
 fn parse_with_budget(file: &[u8], budget: usize) -> Result<CogIndex, TiffError> {
-    let mut b = crate::HeaderBuffer::new();
-    b.insert(0, file);
-    match b.parse(&ParseLimits::new(64, budget))? {
-        crate::Parse::Complete(i) => Ok(i),
-        crate::Parse::Incomplete(_) => unreachable!("whole file is resident"),
-    }
+    parse_cog_with_limits(file, &ParseLimits::new(64, budget))
 }
 
 /// Smallest `max_metadata_bytes` under which `file` parses.
@@ -1917,4 +1912,39 @@ fn retained_gdal_metadata_items_count_against_metadata_budget() {
     );
     let err = parse_with_budget(&build(item), with_item - 1).unwrap_err();
     assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
+}
+
+#[test]
+fn parse_cog_exposes_raw_tiepoints_and_gcp_poly_coefficients() {
+    // 6 GCPs with quadratic warp: x = col + 0.01 * col^2, y = -row - 0.01 * row^2.
+    let pts: [[f64; 6]; 6] = [
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [50.0, 0.0, 0.0, 75.0, 0.0, 0.0],
+        [100.0, 0.0, 0.0, 200.0, 0.0, 0.0],
+        [0.0, 50.0, 0.0, 0.0, -75.0, 0.0],
+        [50.0, 50.0, 0.0, 75.0, -75.0, 0.0],
+        [100.0, 100.0, 0.0, 200.0, -200.0, 0.0],
+    ];
+    let tiff = crate::fixture::RawTiffBuilder::new(100, 100)
+        .gcps_4326(&pts)
+        .tiled(100, 100)
+        .pixels_bytes(vec![0u8; 100 * 100])
+        .build();
+    let idx = parse_cog(&tiff).unwrap();
+    assert_eq!(idx.tiepoints().len(), 36);
+    assert_eq!(idx.tiepoints().as_chunks::<6>().0, &pts);
+    let tr = idx.full_res().transform().unwrap();
+    let poly = tr.gcp_poly().expect("nonlinear GCP polynomial");
+    assert_eq!(poly.order(), crate::PolyOrder::Quadratic);
+    assert!(poly.col_normalization().1 > 0.0);
+    assert!(poly.row_normalization().1 > 0.0);
+    assert!(poly.x_normalization().1 > 0.0);
+    assert!(poly.y_normalization().1 > 0.0);
+    assert_eq!(&poly.forward_x_coeffs()[6..], &[0.0; 4]);
+    assert_eq!(&poly.forward_y_coeffs()[6..], &[0.0; 4]);
+    assert_eq!(&poly.inverse_col_coeffs()[6..], &[0.0; 4]);
+    assert_eq!(&poly.inverse_row_coeffs()[6..], &[0.0; 4]);
+
+    let parts = idx.into_parts();
+    assert_eq!(parts.tiepoints.len(), 36);
 }

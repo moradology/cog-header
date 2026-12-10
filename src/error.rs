@@ -127,6 +127,7 @@ pub enum TiffError {
 
 impl TiffError {
     /// Classify this error into a high-level [`ErrorKind`].
+    #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Truncated { .. } => ErrorKind::Incomplete,

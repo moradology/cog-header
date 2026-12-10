@@ -49,6 +49,16 @@ impl RpcState {
             Self::Absent | Self::Invalid => None,
         }
     }
+
+    /// Consume the state, returning the validated model if present without cloning.
+    #[inline]
+    #[must_use]
+    pub fn into_valid(self) -> Option<Rpc> {
+        match self {
+            Self::Valid(rpc) => Some(*rpc),
+            Self::Absent | Self::Invalid => None,
+        }
+    }
 }
 
 /// Numeric value of a `GDAL_NODATA` tag.
@@ -105,6 +115,13 @@ impl Nodata {
         &self.raw
     }
 
+    /// Consume, returning the NUL- and whitespace-trimmed tag text without cloning.
+    #[inline]
+    #[must_use]
+    pub fn into_raw(self) -> String {
+        self.raw
+    }
+
     /// The numeric value, `None` when the text has no numeric prefix (e.g. `"none"`).
     #[inline]
     pub fn value(&self) -> Option<NodataValue> {
@@ -142,16 +159,22 @@ impl Nodata {
     }
 }
 
-/// Per-band storage behind [`Band`].
+/// Owned per-band `GDAL_METADATA` record (returned by [`CogIndex::into_bands`] and
+/// [`CogIndex::into_parts`]).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct BandInfo {
-    pub(crate) scale: f64,
-    pub(crate) offset: f64,
-    pub(crate) description: String,
-    pub(crate) metadata: Vec<(String, String)>,
+#[non_exhaustive]
+pub struct OwnedBand {
+    /// `SCALE` (default `1.0`): `physical = raw * scale + offset`.
+    pub scale: f64,
+    /// `OFFSET` (default `0.0`).
+    pub offset: f64,
+    /// `DESCRIPTION`, empty when absent.
+    pub description: String,
+    /// Other `(name, value)` items for this band, in file order.
+    pub metadata: Vec<(String, String)>,
 }
 
-impl Default for BandInfo {
+impl Default for OwnedBand {
     fn default() -> Self {
         Self {
             scale: 1.0,
@@ -165,7 +188,7 @@ impl Default for BandInfo {
 /// One band's `GDAL_METADATA`: scale, offset, description, and `sample="N"` items.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Band<'a> {
-    info: &'a BandInfo,
+    info: &'a OwnedBand,
 }
 
 impl<'a> Band<'a> {
@@ -194,6 +217,35 @@ impl<'a> Band<'a> {
     }
 }
 
+/// Owned components of a dismantled [`CogIndex`], returned by [`CogIndex::into_parts`] so
+/// downstream bridges can transfer ownership of every field without cloning.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct CogIndexParts {
+    /// File byte order.
+    pub byte_order: ByteOrder,
+    /// Classic TIFF or BigTIFF.
+    pub variant: TiffVariant,
+    /// Full-resolution image IFD.
+    pub full_res: Ifd,
+    /// Reduced-resolution IFDs, finest first.
+    pub overviews: Box<[Ifd]>,
+    /// Where the pixel ↔ CRS transforms come from.
+    pub georef: GeorefSource,
+    /// RPC00B metadata state.
+    pub rpc: RpcState,
+    /// Decoded GeoKey directory of the full-resolution image.
+    pub geo_keys: GeoKeys,
+    /// `GDAL_NODATA` of the full-resolution image, if present.
+    pub nodata: Option<Nodata>,
+    /// One entry per band of `full_res`.
+    pub bands: Box<[OwnedBand]>,
+    /// RGBA palette lookup table, if present or synthesized.
+    pub color_map: Option<Box<[[u8; 4]]>>,
+    /// Raw `ModelTiepointTag` (tag 33922) values as flat 6-tuples `(I, J, K, X, Y, Z)`.
+    pub tiepoints: Box<[f64]>,
+}
+
 /// Complete parsed metadata of a TIFF / COG: the full-resolution image, its overviews, and
 /// file-level georeferencing and band metadata.
 #[derive(Debug, Clone, PartialEq)]
@@ -208,8 +260,9 @@ pub struct CogIndex {
     pub(crate) geo_keys: GeoKeys,
     pub(crate) nodata: Option<Nodata>,
     /// One entry per band of `full_res`.
-    pub(crate) bands: Box<[BandInfo]>,
+    pub(crate) bands: Box<[OwnedBand]>,
     pub(crate) color_map: Option<Box<[[u8; 4]]>>,
+    pub(crate) tiepoints: Box<[f64]>,
 }
 
 impl CogIndex {
@@ -293,10 +346,10 @@ impl CogIndex {
         self.nodata.as_ref()
     }
 
-    /// Metadata of 0-based band `i`, `None` past the last band.
+    /// Metadata of 0-based `band`, `None` past the last band.
     #[inline]
-    pub fn band(&self, i: usize) -> Option<Band<'_>> {
-        self.bands.get(i).map(|info| Band { info })
+    pub fn band(&self, band: u16) -> Option<Band<'_>> {
+        self.bands.get(usize::from(band)).map(|info| Band { info })
     }
 
     /// Metadata of every band, in order.
@@ -312,6 +365,101 @@ impl CogIndex {
         self.color_map.as_deref()
     }
 
+    /// Raw `ModelTiepointTag` (tag 33922) values of the full-resolution image as flat 6-tuples
+    /// `(col, row, z_px, x, y, z)`, empty when the tag was absent.
+    ///
+    /// Can be passed directly to [`crate::fit_gcps`] or iterated in 6-element chunks via
+    /// `tiepoints().as_chunks::<6>().0`.
+    #[inline]
+    pub fn tiepoints(&self) -> &[f64] {
+        &self.tiepoints
+    }
+
+    /// Consume the index, returning its full-resolution [`Ifd`].
+    #[inline]
+    #[must_use]
+    pub fn into_full_res(self) -> Ifd {
+        self.full_res
+    }
+
+    /// Consume the index, returning its overview [`Ifd`]s (finest first).
+    #[inline]
+    #[must_use]
+    pub fn into_overviews(self) -> Box<[Ifd]> {
+        self.overviews
+    }
+
+    /// Consume the index, returning every level (`full_res` followed by `overviews`).
+    #[inline]
+    #[must_use]
+    pub fn into_levels(self) -> Vec<Ifd> {
+        let mut levels = Vec::with_capacity(1 + self.overviews.len());
+        levels.push(self.full_res);
+        levels.extend(self.overviews);
+        levels
+    }
+
+    /// Consume the index, returning its [`RpcState`].
+    #[inline]
+    #[must_use]
+    pub fn into_rpc(self) -> RpcState {
+        self.rpc
+    }
+
+    /// Consume the index, returning its [`GeoKeys`].
+    #[inline]
+    #[must_use]
+    pub fn into_geo_keys(self) -> GeoKeys {
+        self.geo_keys
+    }
+
+    /// Consume the index, returning its [`Nodata`] value, if any.
+    #[inline]
+    #[must_use]
+    pub fn into_nodata(self) -> Option<Nodata> {
+        self.nodata
+    }
+
+    /// Consume the index, returning its owned RGBA color map, if any.
+    #[inline]
+    #[must_use]
+    pub fn into_color_map(self) -> Option<Box<[[u8; 4]]>> {
+        self.color_map
+    }
+
+    /// Consume the index, returning its raw `ModelTiepointTag` (tag 33922) values.
+    #[inline]
+    #[must_use]
+    pub fn into_tiepoints(self) -> Box<[f64]> {
+        self.tiepoints
+    }
+
+    /// Consume the index, returning its owned per-band metadata records.
+    #[inline]
+    #[must_use]
+    pub fn into_bands(self) -> Box<[OwnedBand]> {
+        self.bands
+    }
+
+    /// Dismantle the index into all of its owned fields without cloning.
+    #[inline]
+    #[must_use]
+    pub fn into_parts(self) -> CogIndexParts {
+        CogIndexParts {
+            byte_order: self.byte_order,
+            variant: self.variant,
+            full_res: self.full_res,
+            overviews: self.overviews,
+            georef: self.georef,
+            rpc: self.rpc,
+            geo_keys: self.geo_keys,
+            nodata: self.nodata,
+            bands: self.bands,
+            color_map: self.color_map,
+            tiepoints: self.tiepoints,
+        }
+    }
+
     /// Attach a validated RPC model (from a `.RPB` sidecar or STAC `rpc:*`).
     ///
     /// With [`GeorefSource::Affine`] or [`GeorefSource::Gcp`] the transforms are unchanged and
@@ -322,6 +470,7 @@ impl CogIndex {
     ///
     /// [`TiffError::InvalidRpc`] if a scaled tangent affine is singular; all transforms are
     /// computed before anything is replaced.
+    #[must_use = "with_rpc consumes and returns the updated CogIndex"]
     pub fn with_rpc(mut self, rpc: Rpc) -> Result<Self, TiffError> {
         if matches!(self.georef, GeorefSource::Affine | GeorefSource::Gcp { .. }) {
             self.rpc = RpcState::Valid(Box::new(rpc));

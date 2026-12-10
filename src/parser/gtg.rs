@@ -35,8 +35,23 @@ impl Grid {
 
     /// Consume, keeping the index.
     #[inline]
+    #[must_use]
     pub fn into_index(self) -> CogIndex {
         self.index
+    }
+
+    /// Consume, returning the owned `(index, gdal_metadata)` without cloning.
+    #[inline]
+    #[must_use]
+    pub fn into_parts(self) -> (CogIndex, Option<String>) {
+        (self.index, self.gdal_metadata)
+    }
+
+    /// Consume, returning the raw `GDAL_METADATA` XML of this IFD if present.
+    #[inline]
+    #[must_use]
+    pub fn into_gdal_metadata(self) -> Option<String> {
+        self.gdal_metadata
     }
 
     /// Raw `GDAL_METADATA` XML of this IFD (GTG grids keep grid-specific items there).

@@ -5,7 +5,7 @@ use crate::buffer::{HeaderBuffer, ParseLimits};
 use crate::error::{Fault, TiffError, Unsupported};
 use crate::gdal_meta::{extract_gdal_rpc_items, parse_gdal_metadata};
 use crate::geo::{Affine2D, GeoKeys, PixelTransform, Rpc};
-use crate::index::{BandInfo, CogIndex, GeorefSource, Nodata, RpcState};
+use crate::index::{CogIndex, GeorefSource, Nodata, OwnedBand, RpcState};
 #[allow(unused_imports)]
 use crate::prelude::*;
 use crate::tags::*;
@@ -426,44 +426,56 @@ fn parse_geo_keys(raw_keys: &[u16], double_params: &[f64], ascii_params: Option<
         };
 
         match key_id {
-            1024 if tiff_tag_loc == 0 => gk.model_type = Some(val_or_offset),
-            1025 if tiff_tag_loc == 0 => gk.raster_type = Some(val_or_offset),
-            1026 => gk.gt_citation = get_ascii(),
-            2048 if tiff_tag_loc == 0 => gk.geographic_type = Some(val_or_offset),
-            2050 if tiff_tag_loc == 0 => gk.geodetic_datum = Some(val_or_offset),
-            2051 if tiff_tag_loc == 0 => gk.prime_meridian = Some(val_or_offset),
-            2054 if tiff_tag_loc == 0 => gk.geog_angular_units = Some(val_or_offset),
-            2056 if tiff_tag_loc == 0 => gk.ellipsoid = Some(val_or_offset),
-            2057 => gk.semi_major_axis = get_double(),
-            2058 => gk.semi_minor_axis = get_double(),
-            2059 => gk.inv_flattening = get_double(),
-            2061 => gk.prime_meridian_long = get_double(),
-            3072 if tiff_tag_loc == 0 => gk.projected_cs_type = Some(val_or_offset),
-            3073 => gk.pcs_citation = get_ascii(),
-            3074 if tiff_tag_loc == 0 => gk.projection_code = Some(val_or_offset),
-            3075 if tiff_tag_loc == 0 => gk.proj_coord_trans = Some(val_or_offset),
-            3076 if tiff_tag_loc == 0 => gk.proj_linear_units = Some(val_or_offset),
-            3078 => gk.std_parallel_1 = get_double(),
-            3079 => gk.std_parallel_2 = get_double(),
-            3080 => gk.nat_origin_long = get_double(),
-            3081 => gk.nat_origin_lat = get_double(),
-            3082 => gk.false_easting = get_double(),
-            3083 => gk.false_northing = get_double(),
-            3084 => gk.false_origin_long = get_double(),
-            3085 => gk.false_origin_lat = get_double(),
-            3086 => gk.false_origin_easting = get_double(),
-            3087 => gk.false_origin_northing = get_double(),
-            3088 => gk.center_long = get_double(),
-            3089 => gk.center_lat = get_double(),
-            3090 => gk.center_easting = get_double(),
-            3091 => gk.center_northing = get_double(),
-            3092 => gk.scale_at_nat_origin = get_double(),
-            3093 => gk.scale_at_center = get_double(),
-            3094 => gk.azimuth_angle = get_double(),
-            3095 => gk.straight_vert_pole_long = get_double(),
-            3096 => gk.rectified_grid_angle = get_double(),
-            4096 if tiff_tag_loc == 0 => gk.vertical_type = Some(val_or_offset),
-            4099 if tiff_tag_loc == 0 => gk.vertical_units = Some(val_or_offset),
+            GEOKEY_GT_MODEL_TYPE if tiff_tag_loc == 0 => gk.model_type = Some(val_or_offset),
+            GEOKEY_GT_RASTER_TYPE if tiff_tag_loc == 0 => gk.raster_type = Some(val_or_offset),
+            GEOKEY_GT_CITATION => gk.gt_citation = get_ascii(),
+            GEOKEY_GEOGRAPHIC_TYPE if tiff_tag_loc == 0 => gk.geographic_type = Some(val_or_offset),
+            GEOKEY_GEOG_GEODETIC_DATUM if tiff_tag_loc == 0 => {
+                gk.geodetic_datum = Some(val_or_offset);
+            }
+            GEOKEY_GEOG_PRIME_MERIDIAN if tiff_tag_loc == 0 => {
+                gk.prime_meridian = Some(val_or_offset);
+            }
+            GEOKEY_GEOG_ANGULAR_UNITS if tiff_tag_loc == 0 => {
+                gk.geog_angular_units = Some(val_or_offset);
+            }
+            GEOKEY_GEOG_ELLIPSOID if tiff_tag_loc == 0 => gk.ellipsoid = Some(val_or_offset),
+            GEOKEY_GEOG_SEMI_MAJOR_AXIS => gk.semi_major_axis = get_double(),
+            GEOKEY_GEOG_SEMI_MINOR_AXIS => gk.semi_minor_axis = get_double(),
+            GEOKEY_GEOG_INV_FLATTENING => gk.inv_flattening = get_double(),
+            GEOKEY_GEOG_PRIME_MERIDIAN_LONG => gk.prime_meridian_long = get_double(),
+            GEOKEY_PROJECTED_CS_TYPE if tiff_tag_loc == 0 => {
+                gk.projected_cs_type = Some(val_or_offset);
+            }
+            GEOKEY_PCS_CITATION => gk.pcs_citation = get_ascii(),
+            GEOKEY_PROJECTION if tiff_tag_loc == 0 => gk.projection_code = Some(val_or_offset),
+            GEOKEY_PROJ_COORD_TRANS if tiff_tag_loc == 0 => {
+                gk.proj_coord_trans = Some(val_or_offset);
+            }
+            GEOKEY_PROJ_LINEAR_UNITS if tiff_tag_loc == 0 => {
+                gk.proj_linear_units = Some(val_or_offset);
+            }
+            GEOKEY_PROJ_STD_PARALLEL_1 => gk.std_parallel_1 = get_double(),
+            GEOKEY_PROJ_STD_PARALLEL_2 => gk.std_parallel_2 = get_double(),
+            GEOKEY_PROJ_NAT_ORIGIN_LONG => gk.nat_origin_long = get_double(),
+            GEOKEY_PROJ_NAT_ORIGIN_LAT => gk.nat_origin_lat = get_double(),
+            GEOKEY_PROJ_FALSE_EASTING => gk.false_easting = get_double(),
+            GEOKEY_PROJ_FALSE_NORTHING => gk.false_northing = get_double(),
+            GEOKEY_PROJ_FALSE_ORIGIN_LONG => gk.false_origin_long = get_double(),
+            GEOKEY_PROJ_FALSE_ORIGIN_LAT => gk.false_origin_lat = get_double(),
+            GEOKEY_PROJ_FALSE_ORIGIN_EASTING => gk.false_origin_easting = get_double(),
+            GEOKEY_PROJ_FALSE_ORIGIN_NORTHING => gk.false_origin_northing = get_double(),
+            GEOKEY_PROJ_CENTER_LONG => gk.center_long = get_double(),
+            GEOKEY_PROJ_CENTER_LAT => gk.center_lat = get_double(),
+            GEOKEY_PROJ_CENTER_EASTING => gk.center_easting = get_double(),
+            GEOKEY_PROJ_CENTER_NORTHING => gk.center_northing = get_double(),
+            GEOKEY_PROJ_SCALE_AT_NAT_ORIGIN => gk.scale_at_nat_origin = get_double(),
+            GEOKEY_PROJ_SCALE_AT_CENTER => gk.scale_at_center = get_double(),
+            GEOKEY_PROJ_AZIMUTH_ANGLE => gk.azimuth_angle = get_double(),
+            GEOKEY_PROJ_STRAIGHT_VERT_POLE_LONG => gk.straight_vert_pole_long = get_double(),
+            GEOKEY_PROJ_RECTIFIED_GRID_ANGLE => gk.rectified_grid_angle = get_double(),
+            GEOKEY_VERTICAL_CS_TYPE if tiff_tag_loc == 0 => gk.vertical_type = Some(val_or_offset),
+            GEOKEY_VERTICAL_UNITS if tiff_tag_loc == 0 => gk.vertical_units = Some(val_or_offset),
             _ => {}
         }
     }
@@ -538,20 +550,29 @@ fn parse_ifd_entries(
 /// file prefix (an `mmap`, a whole file, or a large enough initial Range GET), using
 /// [`ParseLimits::default`].
 ///
-/// For incremental fetching use [`HeaderBuffer`] instead.
+/// For custom limits use [`parse_cog_with_limits`]; for incremental fetching use [`HeaderBuffer`].
 ///
 /// # Errors
 ///
 /// [`TiffError::Truncated`] when an IFD or tag array lies beyond `bytes.len()` (retry with a
 /// longer prefix); any other [`TiffError`] for invalid or unsupported input.
 pub fn parse_cog(bytes: &[u8]) -> Result<CogIndex, TiffError> {
-    if bytes.len() < 8 {
-        return Err(TiffError::Truncated {
-            required: 16,
-            available: bytes.len() as u64,
-        });
-    }
-    match parse_inner(Backing::Contiguous(bytes), &ParseLimits::default())? {
+    parse_cog_with_limits(bytes, &ParseLimits::default())
+}
+
+/// Parse a TIFF/BigTIFF header, every image IFD, GeoKeys, and block tables from a contiguous
+/// file prefix under explicit [`ParseLimits`].
+///
+/// [`parse_cog`] calls this with [`ParseLimits::default`]. For incremental fetching over Range
+/// GETs use [`HeaderBuffer`] instead.
+///
+/// # Errors
+///
+/// [`TiffError::Truncated`] when an IFD or tag array lies beyond `bytes.len()` (retry with a
+/// longer prefix); [`TiffError::LimitExceeded`] past `limits`; any other [`TiffError`] for
+/// invalid or unsupported input.
+pub fn parse_cog_with_limits(bytes: &[u8], limits: &ParseLimits) -> Result<CogIndex, TiffError> {
+    match parse_inner(Backing::Contiguous(bytes), limits)? {
         Ok(index) => Ok(index),
         // A contiguous backing reports shortfalls as `Truncated` itself; never reached.
         Err(missing) => Err(TiffError::Truncated {
@@ -619,8 +640,9 @@ struct CogParseState {
     nodata: Option<Nodata>,
     gdal_metadata_xml: Option<String>,
     color_map: Option<Vec<[u8; 4]>>,
+    tiepoints: Vec<f64>,
     /// Per-band records built (and charged) by `charge_index_finalization`.
-    bands: Option<Vec<BandInfo>>,
+    bands: Option<Vec<OwnedBand>>,
     /// Transform and size of the full-resolution image, scaled for each overview.
     base_transform: Option<PixelTransform>,
     base_size: (u32, u32),
@@ -647,6 +669,7 @@ impl CogParseState {
             nodata: None,
             gdal_metadata_xml: None,
             color_map: None,
+            tiepoints: Vec::new(),
             bands: None,
             base_transform: None,
             base_size: (0, 0),
@@ -688,7 +711,7 @@ impl CogParseState {
             .ifds
             .first()
             .map_or(0, |i| usize::from(i.layout.samples_per_pixel));
-        self.charge_meta_bytes(n_bands.saturating_mul(core::mem::size_of::<BandInfo>()))?;
+        self.charge_meta_bytes(n_bands.saturating_mul(core::mem::size_of::<OwnedBand>()))?;
         let mut scales = vec![1.0f64; n_bands];
         let mut offsets = vec![0.0f64; n_bands];
         let mut band_metadata: Vec<Vec<(String, String)>> = vec![Vec::new(); n_bands];
@@ -712,7 +735,7 @@ impl CogParseState {
                 .into_iter()
                 .zip(offsets)
                 .zip(band_metadata.into_iter().zip(band_descriptions))
-                .map(|((scale, offset), (metadata, description))| BandInfo {
+                .map(|((scale, offset), (metadata, description))| OwnedBand {
                     scale,
                     offset,
                     description,
@@ -817,7 +840,8 @@ impl Default for RawIfdTags {
 ///   `[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?` (rolling back an incomplete exponent with
 ///   no digits, matching C `strtod`).
 /// - Returns `None` when the string is empty or has no numeric prefix (e.g. `"none"`).
-pub(crate) fn parse_gdal_nodata(raw: &str) -> Option<f64> {
+#[must_use]
+pub fn parse_gdal_nodata(raw: &str) -> Option<f64> {
     let trimmed = raw.split('\0').next().unwrap_or(raw).trim_start();
     if trimmed.is_empty() {
         return None;
@@ -1329,6 +1353,11 @@ fn full_res_transform(
     if let Some(rk) = georef.raw_geo_keys {
         state.geo_keys = parse_geo_keys(&rk, &georef.double_params, georef.ascii_params.as_deref());
     }
+    if let Some(tp) = georef.tiepoint {
+        state.charge_meta_bytes(tp.len().saturating_mul(core::mem::size_of::<f64>()))?;
+        state.tiepoints = tp;
+    }
+    let tp_opt = (!state.tiepoints.is_empty()).then_some(state.tiepoints.as_slice());
     let pixel_is_point = state.geo_keys.raster_type == Some(2);
     let affine = if let Some(m) = georef.model_transform {
         if m.len() < 16 {
@@ -1353,7 +1382,7 @@ fn full_res_transform(
             e: m[5],
             f,
         }
-    } else if let (Some(ps), Some(tp)) = (georef.pixel_scale.as_ref(), georef.tiepoint.as_ref())
+    } else if let (Some(ps), Some(tp)) = (georef.pixel_scale.as_ref(), tp_opt)
         && ps.len() >= 2
         && ps[0].is_finite()
         && ps[1].is_finite()
@@ -1377,7 +1406,7 @@ fn full_res_transform(
             e: sy,
             f,
         }
-    } else if let Some(tp) = georef.tiepoint.as_ref()
+    } else if let Some(tp) = tp_opt
         && tp.len() >= 18
     {
         let fit = crate::geo::fit_gcps(tp, pixel_is_point).ok_or(TiffError::Corrupt {
@@ -1389,7 +1418,7 @@ fn full_res_transform(
             residual_px: fit.residual_px(),
         };
         return Ok(Some(fit.into_transform()));
-    } else if let Some(tp) = georef.tiepoint.as_ref()
+    } else if let Some(tp) = tp_opt
         && tp.len() >= 12
     {
         return Err(Unsupported::TooFewGcps(tp.len() / 6).into());
@@ -1699,6 +1728,7 @@ fn finalize_cog_index(
         nodata: state.nodata,
         bands,
         color_map: state.color_map.map(Vec::into_boxed_slice),
+        tiepoints: state.tiepoints.into_boxed_slice(),
     })
 }
 

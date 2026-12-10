@@ -4,7 +4,7 @@
 use crate::prelude::*;
 
 use crate::geo::{Affine2D, GeoKeys, PixelTransform};
-use crate::index::{BandInfo, CogIndex, GeorefSource, RpcState};
+use crate::index::{CogIndex, GeorefSource, OwnedBand, RpcState};
 use crate::types::{
     BlockLayout, ByteOrder, Chunking, Compression, Ifd, Photometric, PlanarConfig, Predictor,
     SampleType, TiffVariant, TileEntry,
@@ -39,14 +39,7 @@ impl IfdBuilder {
             planar_config: PlanarConfig::Chunky,
             compression: Compression::None,
             photometric: None,
-            pixel_to_crs: Some(Affine2D {
-                a: 1.0,
-                b: 0.0,
-                c: 0.0,
-                d: 0.0,
-                e: 1.0,
-                f: 0.0,
-            }),
+            pixel_to_crs: Some(Affine2D::IDENTITY),
             tiles: None,
         }
     }
@@ -195,8 +188,9 @@ impl CogIndexBuilder {
             rpc: RpcState::Absent,
             geo_keys: self.geo_keys,
             nodata: None,
-            bands: vec![BandInfo::default(); n_bands].into_boxed_slice(),
+            bands: vec![OwnedBand::default(); n_bands].into_boxed_slice(),
             color_map: None,
+            tiepoints: Box::default(),
         }
     }
 }

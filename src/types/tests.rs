@@ -1,7 +1,7 @@
 use super::*;
 use crate::error::{ErrorKind, Unsupported};
 use crate::fixture::{CogIndexBuilder, IfdBuilder};
-use crate::geo::GeoKeys;
+use crate::geo::{Affine2D, GeoKeys};
 use crate::index::CogIndex;
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -237,14 +237,14 @@ fn compression_and_photometric_round_trip_codes() {
 
 #[test]
 fn byte_range_invariants() {
-    assert_eq!(ByteRange::new(5, 4), None);
+    assert_eq!(ByteRange::from_start_end(5, 4), None);
     assert_eq!(ByteRange::from_offset_len(u64::MAX, 1), None);
-    let r = ByteRange::new(10, 25).unwrap();
+    let r = ByteRange::from_start_end(10, 25).unwrap();
     assert_eq!(
         (r.start(), r.end(), r.len(), r.is_empty()),
         (10, 25, 15, false)
     );
-    assert!(ByteRange::new(3, 3).unwrap().is_empty());
+    assert!(ByteRange::from_start_end(3, 3).unwrap().is_empty());
     assert_eq!(Range::from(r), 10..25);
     assert_eq!(r.to_string(), "[10..25)");
 }
@@ -323,9 +323,28 @@ fn strip_block_height_is_short_only_for_the_last_strip() {
     ifd.layout.chunking = Chunking::Strips { rows_per_strip: 4 };
     assert_eq!(ifd.tile_grid(), (1, 3));
     assert_eq!(
-        (0..3).map(|ty| ifd.block_height(ty)).collect::<Vec<_>>(),
-        vec![4, 4, 2]
+        (0..4).map(|ty| ifd.block_height(ty)).collect::<Vec<_>>(),
+        vec![4, 4, 2, 0]
     );
+    assert_eq!(ifd.block_height(100), 0);
     ifd.layout.chunking = Chunking::Tiles;
     assert_eq!(ifd.block_height(2), 4);
+    assert_eq!(ifd.block_height(3), 0);
+}
+
+#[test]
+fn plane_count_and_consuming_accessors() {
+    let chunky = sample_ifd(PlanarConfig::Chunky, 3, vec![10; 4], vec![20; 4]);
+    assert_eq!(chunky.plane_count(), 1);
+    let planar = sample_ifd(PlanarConfig::Planar, 3, vec![10; 12], vec![20; 12]);
+    assert_eq!(planar.plane_count(), 3);
+
+    let (layout, transform, mask) = chunky.into_parts();
+    assert!(mask.is_none());
+    let t = transform.unwrap();
+    assert_eq!(t.affine(), Affine2D::IDENTITY);
+    assert_eq!(t.inverse(), Affine2D::IDENTITY);
+    let (extra, jt) = layout.into_buffers();
+    assert!(extra.is_empty());
+    assert!(jt.is_none());
 }

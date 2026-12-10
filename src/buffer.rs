@@ -61,7 +61,8 @@ pub enum Parse<T> {
 /// Chunks are kept sorted and coalesced: inserting bytes that overlap or touch a resident chunk
 /// merges them, so a read spanning two fetches always resolves. Typical use: insert a
 /// speculative 16–128 KiB prefix at offset 0, then loop on [`Self::parse`], fetching whatever
-/// [`Parse::Incomplete`] asks for.
+/// [`Parse::Incomplete`] asks for and inserting each response with [`Self::insert_range`] (which
+/// rejects short reads past EOF with [`TiffError::Truncated`] instead of looping forever).
 ///
 /// ```
 /// use cog_header::{HeaderBuffer, Parse, ParseLimits};
@@ -72,22 +73,14 @@ pub enum Parse<T> {
 /// # }
 /// # fn run(file: &[u8]) -> Result<(), cog_header::TiffError> {
 /// let mut buf = HeaderBuffer::new();
-/// // The speculative prefix may be short; follow-up fetches must not be.
+/// // The speculative prefix may be short; follow-up fetches use `insert_range` so EOF errors cleanly.
 /// buf.insert(0, &file[..file.len().min(16 * 1024)]);
 /// let index = loop {
 ///     match buf.parse(&ParseLimits::default())? {
 ///         Parse::Complete(index) => break index,
 ///         Parse::Incomplete(ranges) => {
 ///             for r in ranges {
-///                 let bytes = fetch(file, r);
-///                 if (bytes.len() as u64) < r.len() {
-///                     // Past EOF: retrying would request the same range forever.
-///                     return Err(cog_header::TiffError::Truncated {
-///                         required: r.end(),
-///                         available: r.start() + bytes.len() as u64,
-///                     });
-///                 }
-///                 buf.insert(r.start(), bytes);
+///                 buf.insert_range(r, fetch(file, r))?;
 ///             }
 ///         }
 ///     }
@@ -183,7 +176,132 @@ impl HeaderBuffer {
         let _ = self.try_insert(offset, bytes);
     }
 
+    /// Add owned `bytes` read from file offset `offset` without copying when the chunk does not
+    /// touch an existing resident chunk.
+    ///
+    /// On 32-bit targets (such as `wasm32`), returns [`TiffError::Corrupt`] instead of truncating
+    /// or panicking if coalescing adjacent chunks would span more than `isize::MAX` bytes.
+    pub fn try_insert_owned(&mut self, offset: u64, mut bytes: Vec<u8>) -> Result<(), TiffError> {
+        let max_len = usize::try_from(u64::MAX - offset).unwrap_or(usize::MAX);
+        if bytes.len() > max_len {
+            bytes.truncate(max_len);
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let end = offset + bytes.len() as u64;
+        let lo = self
+            .chunks
+            .partition_point(|(base, data)| base + (data.len() as u64) < offset);
+        let hi = self.chunks.partition_point(|(base, _)| *base <= end);
+        if lo == hi {
+            self.chunks.insert(lo, (offset, bytes));
+            return Ok(());
+        }
+        self.try_insert(offset, &bytes)
+    }
+
+    /// Add owned `bytes` read from file offset `offset` without copying when the chunk does not
+    /// touch an existing resident chunk.
+    pub fn insert_owned(&mut self, offset: u64, bytes: Vec<u8>) {
+        let _ = self.try_insert_owned(offset, bytes);
+    }
+
+    /// Insert `bytes` fetched for `range`, rejecting short reads with [`TiffError::Truncated`].
+    ///
+    /// Use this for follow-up ranges returned by [`Self::parse`] so a truncated remote file
+    /// errors cleanly instead of requesting the same range forever. Any extra bytes beyond
+    /// `range.len()` (e.g. from rounded-up prefetches starting at `range.start()`) are also
+    /// cached.
+    ///
+    /// # Errors
+    ///
+    /// [`TiffError::Truncated`] if `(bytes.len() as u64) < range.len()`; [`TiffError::Corrupt`]
+    /// if coalescing would overflow addressable memory on 32-bit targets.
+    pub fn insert_range(&mut self, range: ByteRange, bytes: &[u8]) -> Result<(), TiffError> {
+        if (bytes.len() as u64) < range.len() {
+            return Err(TiffError::Truncated {
+                required: range.end(),
+                available: range.start().saturating_add(bytes.len() as u64),
+            });
+        }
+        self.try_insert(range.start(), bytes)
+    }
+
+    /// Owned equivalent of [`Self::insert_range`], avoiding a copy when the new chunk is
+    /// disjoint from existing resident bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`TiffError::Truncated`] if `(bytes.len() as u64) < range.len()`; [`TiffError::Corrupt`]
+    /// if coalescing would overflow addressable memory on 32-bit targets.
+    pub fn insert_range_owned(
+        &mut self,
+        range: ByteRange,
+        bytes: Vec<u8>,
+    ) -> Result<(), TiffError> {
+        if (bytes.len() as u64) < range.len() {
+            return Err(TiffError::Truncated {
+                required: range.end(),
+                available: range.start().saturating_add(bytes.len() as u64),
+            });
+        }
+        self.try_insert_owned(range.start(), bytes)
+    }
+
+    /// Return the contiguous resident slice covering `range`, or `None` if any byte in `range` is
+    /// missing.
+    ///
+    /// Empty ranges always return `Some(&[])`.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, range: ByteRange) -> Option<&[u8]> {
+        if range.is_empty() {
+            return Some(&[]);
+        }
+        Self::lookup(&self.chunks, range.start(), range.end())
+    }
+
+    /// `true` when every byte of `range` is resident in the buffer.
+    #[inline]
+    #[must_use]
+    pub fn contains(&self, range: ByteRange) -> bool {
+        self.get(range).is_some()
+    }
+
+    /// Sub-ranges of `range` that are not yet resident, sorted, disjoint, and non-adjacent.
+    #[must_use]
+    pub fn missing(&self, range: ByteRange) -> Vec<ByteRange> {
+        let mut out = Vec::new();
+        self.push_missing(range, &mut out);
+        out
+    }
+
+    /// Exclusive end offset of the contiguous resident span starting at `offset`, or `offset`
+    /// itself if the byte at `offset` is not resident.
+    #[inline]
+    #[must_use]
+    pub fn resident_end_from(&self, offset: u64) -> u64 {
+        let i = self.chunks.partition_point(|(base, _)| *base <= offset);
+        if let Some((base, data)) = i.checked_sub(1).and_then(|idx| self.chunks.get(idx)) {
+            let end = *base + data.len() as u64;
+            if offset < end {
+                return end;
+            }
+        }
+        offset
+    }
+
+    /// `true` when no bytes have been inserted.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
     /// Total resident bytes.
+    #[inline]
+    #[must_use]
     pub fn resident_len(&self) -> u64 {
         self.chunks.iter().map(|(_, d)| d.len() as u64).sum()
     }
@@ -212,33 +330,43 @@ impl HeaderBuffer {
         data.get(s..e)
     }
 
+    /// Append non-resident sub-ranges of `range` to `out` in ascending order.
+    fn push_missing(&self, range: ByteRange, out: &mut Vec<ByteRange>) {
+        if range.is_empty() {
+            return;
+        }
+        let mut cur = range.start();
+        let first = self
+            .chunks
+            .partition_point(|(base, data)| base + data.len() as u64 <= cur);
+        for (base, data) in &self.chunks[first..] {
+            if *base >= range.end() {
+                break;
+            }
+            if *base > cur {
+                out.extend(ByteRange::from_start_end(cur, *base));
+            }
+            cur = cur.max(base + data.len() as u64);
+        }
+        if cur < range.end() {
+            out.extend(ByteRange::from_start_end(cur, range.end()));
+        }
+    }
+
     /// Remove resident bytes from `missing`, then sort and merge.
     fn subtract_resident(&self, missing: Vec<ByteRange>) -> Vec<ByteRange> {
         let mut out: Vec<ByteRange> = Vec::with_capacity(missing.len());
         for r in missing {
-            let mut cur = r.start();
-            let first = self
-                .chunks
-                .partition_point(|(base, data)| base + data.len() as u64 <= cur);
-            for (base, data) in &self.chunks[first..] {
-                if *base >= r.end() {
-                    break;
-                }
-                if *base > cur {
-                    out.extend(ByteRange::new(cur, *base));
-                }
-                cur = cur.max(base + data.len() as u64);
-            }
-            if cur < r.end() {
-                out.extend(ByteRange::new(cur, r.end()));
-            }
+            self.push_missing(r, &mut out);
         }
         out.sort_unstable();
         let mut merged: Vec<ByteRange> = Vec::with_capacity(out.len());
         for r in out {
             match merged.last_mut() {
                 Some(last) if r.start() <= last.end() => {
-                    if let Some(joined) = ByteRange::new(last.start(), last.end().max(r.end())) {
+                    if let Some(joined) =
+                        ByteRange::from_start_end(last.start(), last.end().max(r.end()))
+                    {
                         *last = joined;
                     }
                 }
@@ -254,7 +382,7 @@ mod tests {
     use super::*;
 
     fn r(s: u64, e: u64) -> ByteRange {
-        ByteRange::new(s, e).unwrap()
+        ByteRange::from_start_end(s, e).unwrap()
     }
 
     #[test]
@@ -333,5 +461,51 @@ mod tests {
         b.insert(30, &[0; 10]);
         let got = b.subtract_resident(vec![r(5, 45), r(0, 3), r(2, 6), r(12, 18)]);
         assert_eq!(got, vec![r(0, 10), r(20, 30), r(40, 45)]);
+    }
+
+    #[test]
+    fn sparse_cache_inspection_and_insert_range() {
+        let mut b = HeaderBuffer::new();
+        assert!(b.is_empty());
+        assert_eq!(b.resident_end_from(0), 0);
+        assert_eq!(b.get(r(10, 10)), Some(&[][..]));
+        assert!(b.contains(r(10, 10)));
+        assert!(b.missing(r(10, 10)).is_empty());
+
+        b.insert_owned(10, vec![1, 2, 3, 4]);
+        assert!(!b.is_empty());
+        assert_eq!(b.get(r(10, 14)), Some(&[1, 2, 3, 4][..]));
+        assert_eq!(b.get(r(11, 13)), Some(&[2, 3][..]));
+        assert_eq!(b.get(r(9, 14)), None);
+        assert_eq!(b.get(r(10, 15)), None);
+        assert!(b.contains(r(11, 13)));
+        assert!(!b.contains(r(9, 14)));
+        assert_eq!(b.resident_end_from(0), 0);
+        assert_eq!(b.resident_end_from(10), 14);
+        assert_eq!(b.resident_end_from(12), 14);
+        assert_eq!(b.resident_end_from(14), 14);
+
+        // insert_range rejects short reads with Truncated without modifying the buffer.
+        let err = b.insert_range(r(20, 28), &[9, 9, 9]).unwrap_err();
+        assert_eq!(
+            err,
+            TiffError::Truncated {
+                required: 28,
+                available: 23,
+            }
+        );
+        assert!(!b.contains(r(20, 23)));
+
+        // Exact or longer reads succeed and cache any prefetched tail.
+        b.insert_range(r(20, 24), &[5, 6, 7, 8, 9]).unwrap();
+        assert_eq!(b.get(r(20, 25)), Some(&[5, 6, 7, 8, 9][..]));
+        assert_eq!(b.missing(r(5, 30)), vec![r(5, 10), r(14, 20), r(25, 30)]);
+
+        // insert_range_owned fills the gap and coalesces into one contiguous chunk.
+        b.insert_range_owned(r(14, 20), vec![0; 6]).unwrap();
+        assert_eq!(b.resident_end_from(10), 25);
+        assert!(b.contains(r(10, 25)));
+        assert!(b.missing(r(10, 25)).is_empty());
+        assert_eq!(b.chunks.len(), 1);
     }
 }

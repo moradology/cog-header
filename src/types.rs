@@ -20,9 +20,12 @@ pub struct ByteRange {
 
 impl ByteRange {
     /// `[start, end)`, or `None` when `start > end`.
+    ///
+    /// Prefer [`Self::from_offset_len`] when you have an offset and byte length rather than
+    /// inclusive-start / exclusive-end bounds.
     #[inline]
     #[must_use]
-    pub const fn new(start: u64, end: u64) -> Option<Self> {
+    pub const fn from_start_end(start: u64, end: u64) -> Option<Self> {
         if start <= end {
             Some(Self { start, end })
         } else {
@@ -271,8 +274,10 @@ pub enum Compression {
 }
 
 impl Compression {
-    /// Map a tag 259 value (before `LercParameters` refinement).
-    pub(crate) const fn from_code(code: u16) -> Self {
+    /// Map a TIFF tag 259 (`Compression`) numeric code (before `LercParameters` refinement).
+    #[inline]
+    #[must_use]
+    pub const fn from_code(code: u16) -> Self {
         match code {
             1 => Self::None,
             5 => Self::Lzw,
@@ -319,6 +324,18 @@ pub enum Predictor {
 }
 
 impl Predictor {
+    /// Map a TIFF tag 317 (`Predictor`) numeric code, returning `None` for unknown codes.
+    #[inline]
+    #[must_use]
+    pub const fn from_code(code: u16) -> Option<Self> {
+        match code {
+            1 => Some(Self::None),
+            2 => Some(Self::HorizontalInt),
+            3 => Some(Self::FloatingPoint),
+            _ => None,
+        }
+    }
+
     /// TIFF tag 317 (`Predictor`) numeric code.
     #[inline]
     pub const fn tiff_code(self) -> u16 {
@@ -405,8 +422,10 @@ pub enum Photometric {
 }
 
 impl Photometric {
-    /// Map a tag 262 value.
-    pub(crate) const fn from_code(code: u16) -> Self {
+    /// Map a TIFF tag 262 (`PhotometricInterpretation`) numeric code.
+    #[inline]
+    #[must_use]
+    pub const fn from_code(code: u16) -> Self {
         match code {
             0 => Self::MinIsWhite,
             1 => Self::MinIsBlack,
@@ -611,6 +630,28 @@ impl BlockLayout {
     pub fn ycbcr(&self) -> Option<&YCbCrParams> {
         self.ycbcr.as_ref()
     }
+
+    /// Consume the layout, returning the owned `ExtraSamples` slice.
+    #[inline]
+    #[must_use]
+    pub fn into_extra_samples(self) -> Box<[u16]> {
+        self.extra_samples
+    }
+
+    /// Consume the layout, returning the owned `JPEGTables` payload if present.
+    #[inline]
+    #[must_use]
+    pub fn into_jpeg_tables(self) -> Option<Box<[u8]>> {
+        self.jpeg_tables
+    }
+
+    /// Consume the layout, returning both owned variable-length buffers
+    /// `(extra_samples, jpeg_tables)` without cloning.
+    #[inline]
+    #[must_use]
+    pub fn into_buffers(self) -> (Box<[u16]>, Option<Box<[u8]>>) {
+        (self.extra_samples, self.jpeg_tables)
+    }
 }
 
 /// Everything a decoder needs for one internal transparency mask block.
@@ -675,15 +716,24 @@ impl TileEntry {
     }
 }
 
-/// Rows actually stored in block row `ty` (shorter for the last strip; tiles are padded).
+/// Rows actually stored in block row `ty` (shorter for the last strip; tiles are padded;
+/// `0` when `ty >= tiles_down`).
 #[inline]
-fn stored_rows(chunking: Chunking, image_height: u32, block_height: u32, ty: u32) -> u32 {
+fn stored_rows(
+    chunking: Chunking,
+    image_height: u32,
+    block_height: u32,
+    tiles_down: u32,
+    ty: u32,
+) -> u32 {
+    if ty >= tiles_down {
+        return 0;
+    }
     match chunking {
         Chunking::Tiles => block_height,
         Chunking::Strips { .. } => image_height
             .saturating_sub(ty.saturating_mul(block_height))
-            .min(block_height)
-            .max(1),
+            .min(block_height),
     }
 }
 
@@ -725,13 +775,14 @@ impl MaskIfd {
         (self.tiles_across, self.tiles_down)
     }
 
-    /// Rows stored in block row `ty` (shorter for the final strip).
+    /// Rows stored in block row `ty` (shorter for the final strip; `0` when `ty >= tiles_down`).
     #[inline]
     pub fn block_height(&self, ty: u32) -> u32 {
         stored_rows(
             self.layout.chunking,
             self.height,
             self.layout.block_height,
+            self.tiles_down,
             ty,
         )
     }
@@ -799,6 +850,20 @@ impl Ifd {
         (self.tiles_across, self.tiles_down)
     }
 
+    /// Number of independent block planes stored in this IFD: `1` for [`PlanarConfig::Chunky`],
+    /// [`BlockLayout::samples_per_pixel`] for [`PlanarConfig::Planar`].
+    ///
+    /// Loop `0..ifd.plane_count()` (not `0..ifd.layout().samples_per_pixel()`) when fetching
+    /// every distinct block in an IFD.
+    #[inline]
+    #[must_use]
+    pub fn plane_count(&self) -> u16 {
+        match self.layout.planar_config {
+            PlanarConfig::Chunky => 1,
+            PlanarConfig::Planar => self.layout.samples_per_pixel,
+        }
+    }
+
     /// Pixel ↔ CRS transform, `None` when the image is not georeferenced
     /// ([`crate::GeorefSource::None`]).
     #[inline]
@@ -812,14 +877,43 @@ impl Ifd {
         self.mask.as_deref()
     }
 
+    /// Consume the IFD, returning its owned [`BlockLayout`].
+    #[inline]
+    #[must_use]
+    pub fn into_layout(self) -> BlockLayout {
+        self.layout
+    }
+
+    /// Consume the IFD, returning its owned [`PixelTransform`], if any.
+    #[inline]
+    #[must_use]
+    pub fn into_transform(self) -> Option<PixelTransform> {
+        self.transform
+    }
+
+    /// Consume the IFD, returning its owned internal transparency [`MaskIfd`], if any.
+    #[inline]
+    #[must_use]
+    pub fn into_mask(self) -> Option<MaskIfd> {
+        self.mask.map(|m| *m)
+    }
+
+    /// Consume the IFD, returning its owned `(layout, transform, mask)` without cloning.
+    #[inline]
+    #[must_use]
+    pub fn into_parts(self) -> (BlockLayout, Option<PixelTransform>, Option<MaskIfd>) {
+        (self.layout, self.transform, self.mask.map(|m| *m))
+    }
+
     /// Rows stored in block row `ty`: the tile height for tiled images, and for strips
-    /// `min(rows_per_strip, height - ty * rows_per_strip)`.
+    /// `min(rows_per_strip, height - ty * rows_per_strip)`. Returns `0` when `ty >= tiles_down`.
     #[inline]
     pub fn block_height(&self, ty: u32) -> u32 {
         stored_rows(
             self.layout.chunking,
             self.height,
             self.layout.block_height,
+            self.tiles_down,
             ty,
         )
     }
@@ -827,7 +921,10 @@ impl Ifd {
     /// Locate block `(tx, ty)` of 0-based `band`.
     ///
     /// For [`PlanarConfig::Chunky`] every band lives in the same block, so any `band` below
-    /// `samples_per_pixel` resolves to it; for [`PlanarConfig::Planar`] `band` selects the plane.
+    /// `samples_per_pixel` resolves to that shared block; for [`PlanarConfig::Planar`] `band`
+    /// selects the plane. To iterate every distinct stored block without fetching chunky tiles
+    /// multiple times, loop `band` over `0..ifd.plane_count()` rather than
+    /// `0..ifd.layout().samples_per_pixel()`.
     ///
     /// # Errors
     ///

@@ -28,28 +28,22 @@ fn inspect(header_and_ifds: &[u8]) -> Result<(), TiffError> {
 }
 ```
 
-For remote files, insert the first 16–128 KiB into a `HeaderBuffer`, fetch whatever ranges `parse` asks for (each fetch must return the full range, or the file is truncated), insert them, and parse again until it returns `Parse::Complete(index)`:
+For remote files, insert the first 16–128 KiB into a `HeaderBuffer`, fetch whatever ranges `parse` asks for, insert them with `insert_range` (which rejects short reads past EOF with `TiffError::Truncated` instead of retrying forever), and parse again until it returns `Parse::Complete(index)`:
 
 ```rust
 use cog_header::{ByteRange, CogIndex, HeaderBuffer, Parse, ParseLimits, TiffError};
 
 fn open(fetch: impl Fn(ByteRange) -> Vec<u8>) -> Result<CogIndex, TiffError> {
     let mut buf = HeaderBuffer::new();
-    buf.insert(0, &fetch(ByteRange::new(0, 16 * 1024).unwrap()));
+    let initial = ByteRange::from_start_end(0, 16 * 1024).unwrap();
+    buf.insert_owned(0, fetch(initial));
     loop {
         match buf.parse(&ParseLimits::default())? {
             Parse::Complete(index) => return Ok(index),
             Parse::Incomplete(ranges) => {
                 for r in ranges {
-                    let bytes = fetch(r);
-                    // A short follow-up fetch (past EOF) would repeat the same request forever.
-                    if (bytes.len() as u64) < r.len() {
-                        return Err(TiffError::Truncated {
-                            required: r.end(),
-                            available: r.start() + bytes.len() as u64,
-                        });
-                    }
-                    buf.insert(r.start(), &bytes);
+                    // Rejects short follow-up fetches (past EOF) with `TiffError::Truncated`.
+                    buf.insert_range(r, &fetch(r))?;
                 }
             }
         }
@@ -57,7 +51,7 @@ fn open(fetch: impl Fn(ByteRange) -> Vec<u8>) -> Result<CogIndex, TiffError> {
 }
 ```
 
-`ParseLimits` (IFD count and metadata byte budget) applies to `HeaderBuffer::parse` and `parse_grids` alike; `parse_cog` uses the defaults. Errors are a `#[non_exhaustive]` `TiffError` with a coarse `kind()` (`Incomplete`, `Corrupt`, `Unsupported`, `LimitExceeded`, `OutOfBounds`). Unknown compression and photometric codes are reported (`Compression::Other`, `Photometric::Other`) rather than rejected: the decoder decides.
+`ParseLimits` (IFD count, metadata byte budget, and per-tag caps) applies to `parse_cog_with_limits`, `HeaderBuffer::parse`, and `parse_grids` alike; `parse_cog` uses the defaults. Errors are a `#[non_exhaustive]` `TiffError` with a coarse `kind()` (`Incomplete`, `Corrupt`, `Unsupported`, `LimitExceeded`, `OutOfBounds`). Unknown compression and photometric codes are reported (`Compression::Other`, `Photometric::Other`) rather than rejected: the decoder decides.
 
 ## What this is not
 

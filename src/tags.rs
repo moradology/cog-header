@@ -118,3 +118,84 @@ pub const TYPE_LONG8: u16 = 16;
 pub const TYPE_SLONG8: u16 = 17;
 /// BigTIFF 64-bit unsigned IFD offset (`IFD8`, type 18).
 pub const TYPE_IFD8: u16 = 18;
+
+// ---------------------------------------------------------------------------
+// GeoTIFF GeoKey IDs (GeoKeyDirectoryTag 34735)
+// ---------------------------------------------------------------------------
+
+/// `GTModelTypeGeoKey` (1024): 1 projected, 2 geographic, 3 geocentric.
+pub const GEOKEY_GT_MODEL_TYPE: u16 = 1024;
+/// `GTRasterTypeGeoKey` (1025): 1 PixelIsArea, 2 PixelIsPoint.
+pub const GEOKEY_GT_RASTER_TYPE: u16 = 1025;
+/// `GTCitationGeoKey` (1026): free-text GeoTIFF citation.
+pub const GEOKEY_GT_CITATION: u16 = 1026;
+/// `GeographicTypeGeoKey` (2048): geographic CRS EPSG code.
+pub const GEOKEY_GEOGRAPHIC_TYPE: u16 = 2048;
+/// `GeogGeodeticDatumGeoKey` (2050): geodetic datum EPSG code.
+pub const GEOKEY_GEOG_GEODETIC_DATUM: u16 = 2050;
+/// `GeogPrimeMeridianGeoKey` (2051): prime meridian EPSG code.
+pub const GEOKEY_GEOG_PRIME_MERIDIAN: u16 = 2051;
+/// `GeogAngularUnitsGeoKey` (2054): angular unit EPSG code (e.g. 9102 degrees).
+pub const GEOKEY_GEOG_ANGULAR_UNITS: u16 = 2054;
+/// `GeogEllipsoidGeoKey` (2056): ellipsoid EPSG code (e.g. 7030 WGS84).
+pub const GEOKEY_GEOG_ELLIPSOID: u16 = 2056;
+/// `GeogSemiMajorAxisGeoKey` (2057): ellipsoid semi-major axis.
+pub const GEOKEY_GEOG_SEMI_MAJOR_AXIS: u16 = 2057;
+/// `GeogSemiMinorAxisGeoKey` (2058): ellipsoid semi-minor axis.
+pub const GEOKEY_GEOG_SEMI_MINOR_AXIS: u16 = 2058;
+/// `GeogInvFlatteningGeoKey` (2059): ellipsoid inverse flattening.
+pub const GEOKEY_GEOG_INV_FLATTENING: u16 = 2059;
+/// `GeogPrimeMeridianLongGeoKey` (2061): prime meridian longitude.
+pub const GEOKEY_GEOG_PRIME_MERIDIAN_LONG: u16 = 2061;
+/// `ProjectedCSTypeGeoKey` (3072): projected CRS EPSG code (`32767` = user-defined).
+pub const GEOKEY_PROJECTED_CS_TYPE: u16 = 3072;
+/// `PCSCitationGeoKey` (3073): projected CRS citation (e.g. GDAL `ESRI PE String = ...`).
+pub const GEOKEY_PCS_CITATION: u16 = 3073;
+/// `ProjectionGeoKey` (3074): projection EPSG code (`32767` = user-defined).
+pub const GEOKEY_PROJECTION: u16 = 3074;
+/// `ProjCoordTransGeoKey` (3075): coordinate transformation method code.
+pub const GEOKEY_PROJ_COORD_TRANS: u16 = 3075;
+/// `ProjLinearUnitsGeoKey` (3076): linear unit code (e.g. 9001 metre).
+pub const GEOKEY_PROJ_LINEAR_UNITS: u16 = 3076;
+/// `ProjStdParallel1GeoKey` (3078): first standard parallel.
+pub const GEOKEY_PROJ_STD_PARALLEL_1: u16 = 3078;
+/// `ProjStdParallel2GeoKey` (3079): second standard parallel.
+pub const GEOKEY_PROJ_STD_PARALLEL_2: u16 = 3079;
+/// `ProjNatOriginLongGeoKey` (3080): longitude of natural origin.
+pub const GEOKEY_PROJ_NAT_ORIGIN_LONG: u16 = 3080;
+/// `ProjNatOriginLatGeoKey` (3081): latitude of natural origin.
+pub const GEOKEY_PROJ_NAT_ORIGIN_LAT: u16 = 3081;
+/// `ProjFalseEastingGeoKey` (3082): false easting.
+pub const GEOKEY_PROJ_FALSE_EASTING: u16 = 3082;
+/// `ProjFalseNorthingGeoKey` (3083): false northing.
+pub const GEOKEY_PROJ_FALSE_NORTHING: u16 = 3083;
+/// `ProjFalseOriginLongGeoKey` (3084): longitude of false origin.
+pub const GEOKEY_PROJ_FALSE_ORIGIN_LONG: u16 = 3084;
+/// `ProjFalseOriginLatGeoKey` (3085): latitude of false origin.
+pub const GEOKEY_PROJ_FALSE_ORIGIN_LAT: u16 = 3085;
+/// `ProjFalseOriginEastingGeoKey` (3086): easting at false origin.
+pub const GEOKEY_PROJ_FALSE_ORIGIN_EASTING: u16 = 3086;
+/// `ProjFalseOriginNorthingGeoKey` (3087): northing at false origin.
+pub const GEOKEY_PROJ_FALSE_ORIGIN_NORTHING: u16 = 3087;
+/// `ProjCenterLongGeoKey` (3088): longitude of projection center.
+pub const GEOKEY_PROJ_CENTER_LONG: u16 = 3088;
+/// `ProjCenterLatGeoKey` (3089): latitude of projection center.
+pub const GEOKEY_PROJ_CENTER_LAT: u16 = 3089;
+/// `ProjCenterEastingGeoKey` (3090): easting at projection center.
+pub const GEOKEY_PROJ_CENTER_EASTING: u16 = 3090;
+/// `ProjCenterNorthingGeoKey` (3091): northing at projection center.
+pub const GEOKEY_PROJ_CENTER_NORTHING: u16 = 3091;
+/// `ProjScaleAtNatOriginGeoKey` (3092): scale factor at natural origin.
+pub const GEOKEY_PROJ_SCALE_AT_NAT_ORIGIN: u16 = 3092;
+/// `ProjScaleAtCenterGeoKey` (3093): scale factor at projection center.
+pub const GEOKEY_PROJ_SCALE_AT_CENTER: u16 = 3093;
+/// `ProjAzimuthAngleGeoKey` (3094): azimuth angle of initial line.
+pub const GEOKEY_PROJ_AZIMUTH_ANGLE: u16 = 3094;
+/// `ProjStraightVertPoleLongGeoKey` (3095): central meridian of polar stereographic.
+pub const GEOKEY_PROJ_STRAIGHT_VERT_POLE_LONG: u16 = 3095;
+/// `ProjRectifiedGridAngleGeoKey` (3096): rectified grid angle.
+pub const GEOKEY_PROJ_RECTIFIED_GRID_ANGLE: u16 = 3096;
+/// `VerticalCSTypeGeoKey` (4096): vertical CRS EPSG code.
+pub const GEOKEY_VERTICAL_CS_TYPE: u16 = 4096;
+/// `VerticalUnitsGeoKey` (4099): vertical linear units EPSG code.
+pub const GEOKEY_VERTICAL_UNITS: u16 = 4099;

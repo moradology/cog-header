@@ -8,7 +8,7 @@
 //!
 //! | Operation | Where |
 //! |---|---|
-//! | Parse a contiguous prefix | [`parse_cog`] |
+//! | Parse a contiguous prefix | [`parse_cog`], [`parse_cog_with_limits`] |
 //! | Parse incrementally from Range GETs | [`HeaderBuffer`], [`Parse`] |
 //! | Parse every grid of a PROJ GTG file | [`parse_grids`], [`Grid`] |
 //! | Resource limits | [`ParseLimits`] |
@@ -115,9 +115,11 @@ pub use error::{ErrorKind, TiffError, Unsupported};
 pub use geo::{
     Affine2D, GcpFit, GcpPoly, GeoKeys, PixelTransform, PolyOrder, Rpc, RpcCoeffs, fit_gcps,
 };
-pub use index::{Band, CogIndex, GeorefSource, Nodata, NodataValue, RpcState};
+pub use index::{
+    Band, CogIndex, CogIndexParts, GeorefSource, Nodata, NodataValue, OwnedBand, RpcState,
+};
 pub use parser::gtg::{Grid, parse_grids};
-pub use parser::parse_cog;
+pub use parser::{parse_cog, parse_cog_with_limits, parse_gdal_nodata};
 pub use types::{
     BlockLayout, ByteOrder, ByteRange, Chunking, Compression, Ifd, MaskBlockLayout, MaskIfd,
     Photometric, PlanarConfig, Predictor, SampleType, TiffVariant, TileLocation, YCbCrParams,

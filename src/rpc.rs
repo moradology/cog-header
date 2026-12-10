@@ -43,7 +43,9 @@ fn parse_coeff_20(s: &str) -> Option<[f64; 20]> {
 }
 
 /// Parse a GDAL-style boolean flag: `yes`, `true` (case-insensitive) or `1` are `true`.
-pub(crate) fn parse_bool_flag(s: &str) -> bool {
+#[inline]
+#[must_use]
+pub fn parse_bool_flag(s: &str) -> bool {
     let t = s.trim();
     t.eq_ignore_ascii_case("yes") || t.eq_ignore_ascii_case("true") || t == "1"
 }
