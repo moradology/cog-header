@@ -51,11 +51,12 @@ pub enum Unsupported {
         /// The sample type it was applied to.
         sample_type: SampleType,
     },
-    /// Non-JPEG YCbCr with chroma subsampling other than 1x1, a layout other than 8-bit chunky
-    /// with at least three bands, a codec other than None/Deflate/LZW/Zstd/PackBits, or malformed
-    /// `YCbCrCoefficients` / `ReferenceBlackWhite` values.
-    #[error("YCbCr layout (only 1x1-subsampled 8-bit chunky non-JPEG YCbCr is modelled)")]
-    YCbCr,
+    /// Non-JPEG YCbCr layout or tag parameters not modelled by this crate.
+    #[error("YCbCr layout: {reason}")]
+    YCbCr {
+        /// Specific reason this YCbCr layout was rejected.
+        reason: &'static str,
+    },
     /// The image has neither a complete tile table nor a complete strip table.
     #[error("image is neither tiled nor stripped")]
     NotTiled,
@@ -80,8 +81,11 @@ pub enum TiffError {
         available: u64,
     },
     /// The first bytes are not a Classic TIFF or BigTIFF header.
-    #[error("invalid TIFF header magic or byte order")]
-    InvalidHeader,
+    #[error("invalid TIFF header magic or byte order (bytes {bytes:02x?})")]
+    InvalidHeader {
+        /// The first 8 bytes read from offset 0.
+        bytes: [u8; 8],
+    },
     /// Structurally invalid input.
     #[error("corrupt TIFF structure: {what}{}", Context(*.tag, *.ifd_offset))]
     Corrupt {
@@ -96,10 +100,14 @@ pub enum TiffError {
     #[error("unsupported: {0}")]
     Unsupported(Unsupported),
     /// A resource limit was exceeded; `limit` names it (e.g. `"max_metadata_bytes"`).
-    #[error("resource limit exceeded: {limit}")]
+    #[error("resource limit exceeded: {limit} (actual {actual}, max {max})")]
     LimitExceeded {
         /// Name of the exceeded limit.
         limit: &'static str,
+        /// Observed or requested value that crossed the limit (saturating on overflow).
+        actual: u64,
+        /// Configured upper bound.
+        max: u64,
     },
     /// Tile coordinates or band are outside the IFD's tile grid.
     #[error(
@@ -119,10 +127,13 @@ pub enum TiffError {
         /// Bands addressable through [`crate::Ifd::tile`].
         bands: u16,
     },
-    /// RPC coefficients failed validation in [`crate::Rpc::new`] (non-finite values, a zero
-    /// scale, an all-zero denominator, or a singular tangent affine).
-    #[error("invalid RPC00B coefficients")]
-    InvalidRpc,
+    /// RPC00B metadata failed parsing or validation (missing/malformed field, non-finite value,
+    /// zero scale, identically-zero denominator, or singular tangent affine).
+    #[error("invalid RPC00B model: {reason}")]
+    InvalidRpc {
+        /// Why the RPC metadata or model was rejected.
+        reason: &'static str,
+    },
 }
 
 impl TiffError {
@@ -131,7 +142,9 @@ impl TiffError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Truncated { .. } => ErrorKind::Incomplete,
-            Self::InvalidHeader | Self::Corrupt { .. } | Self::InvalidRpc => ErrorKind::Corrupt,
+            Self::InvalidHeader { .. } | Self::Corrupt { .. } | Self::InvalidRpc { .. } => {
+                ErrorKind::Corrupt
+            }
             Self::Unsupported(_) => ErrorKind::Unsupported,
             Self::LimitExceeded { .. } => ErrorKind::LimitExceeded,
             Self::TileOutOfRange { .. } => ErrorKind::OutOfBounds,
@@ -149,8 +162,13 @@ impl TiffError {
     }
 
     #[inline]
-    pub(crate) const fn limit(limit: &'static str) -> Self {
-        Self::LimitExceeded { limit }
+    pub(crate) const fn limit(limit: &'static str, actual: u64, max: u64) -> Self {
+        Self::LimitExceeded { limit, actual, max }
+    }
+
+    #[inline]
+    pub(crate) const fn invalid_rpc(reason: &'static str) -> Self {
+        Self::InvalidRpc { reason }
     }
 
     /// Fill in missing `Corrupt` context; context already present (set closer to the fault) wins.

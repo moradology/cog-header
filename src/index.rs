@@ -476,8 +476,9 @@ impl CogIndex {
             self.rpc = RpcState::Valid(Box::new(rpc));
             return Ok(self);
         }
-        let base =
-            PixelTransform::from_affine(rpc.tangent_affine()).ok_or(TiffError::InvalidRpc)?;
+        let base = PixelTransform::from_affine(rpc.tangent_affine()).ok_or(
+            TiffError::invalid_rpc("tangent affine at model origin is singular"),
+        )?;
         let (bw, bh) = self.full_res.size();
         let scaled = |ifd: &Ifd| {
             let (w, h) = ifd.size();
@@ -485,7 +486,9 @@ impl CogIndex {
                 f64::from(bw.max(1)) / f64::from(w.max(1)),
                 f64::from(bh.max(1)) / f64::from(h.max(1)),
             )
-            .ok_or(TiffError::InvalidRpc)
+            .ok_or(TiffError::invalid_rpc(
+                "scaled overview tangent affine is singular",
+            ))
         };
         let overview_transforms = self
             .overviews

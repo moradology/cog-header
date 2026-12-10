@@ -11,12 +11,20 @@ use crate::types::ByteRange;
 pub(crate) const DEFAULT_MAX_IFDS: usize = 4096;
 /// Default [`ParseLimits::max_metadata_bytes`] (64 MiB).
 pub(crate) const DEFAULT_MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
+/// Default [`ParseLimits::max_ifd_entries`].
+pub(crate) const DEFAULT_MAX_IFD_ENTRIES: u64 = 65_536;
+/// Default [`ParseLimits::max_tag_array_bytes`] (32 MiB).
+pub(crate) const DEFAULT_MAX_TAG_ARRAY_BYTES: u64 = 32 * 1024 * 1024;
+/// Default [`ParseLimits::max_jpeg_tables_bytes`] (64 KiB).
+pub(crate) const DEFAULT_MAX_JPEG_TABLES_BYTES: usize = 64 * 1024;
 
-/// Resource limits shared by [`crate::parse_cog`], [`HeaderBuffer::parse`] and
-/// [`crate::parse_grids`].
+/// Resource limits shared by [`crate::parse_cog`], [`crate::parse_cog_with_limits`],
+/// [`HeaderBuffer::parse`] and [`crate::parse_grids`].
 ///
-/// Both apply to a whole parse, not to each IFD. `#[non_exhaustive]`: build one with
-/// [`Self::new`] or [`Self::default`] and adjust the public fields.
+/// Cumulative budgets (`max_ifds`, `max_metadata_bytes`) apply to a whole parse; per-IFD /
+/// per-tag caps (`max_ifd_entries`, `max_tag_array_bytes`, `max_jpeg_tables_bytes`) guard
+/// individual structures. `#[non_exhaustive]`: build one with [`Self::new`] or
+/// [`Self::default`] and adjust the public fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ParseLimits {
@@ -26,15 +34,27 @@ pub struct ParseLimits {
     /// Budget for decoded tag arrays, and separately for metadata retained by the result.
     /// Default: 64 MiB.
     pub max_metadata_bytes: usize,
+    /// Maximum number of directory entries in a single IFD.
+    /// Default: 65,536.
+    pub max_ifd_entries: u64,
+    /// Maximum wire or decoded byte size of a single tag array.
+    /// Default: 32 MiB.
+    pub max_tag_array_bytes: u64,
+    /// Maximum byte size of a `JPEGTables` (tag 347) payload.
+    /// Default: 64 KiB.
+    pub max_jpeg_tables_bytes: usize,
 }
 
 impl ParseLimits {
-    /// Limits with explicit values.
+    /// Limits with explicit `max_ifds` and `max_metadata_bytes`, and default per-tag caps.
     #[must_use]
     pub const fn new(max_ifds: usize, max_metadata_bytes: usize) -> Self {
         Self {
             max_ifds,
             max_metadata_bytes,
+            max_ifd_entries: DEFAULT_MAX_IFD_ENTRIES,
+            max_tag_array_bytes: DEFAULT_MAX_TAG_ARRAY_BYTES,
+            max_jpeg_tables_bytes: DEFAULT_MAX_JPEG_TABLES_BYTES,
         }
     }
 }

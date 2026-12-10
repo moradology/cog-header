@@ -884,9 +884,8 @@ pub struct RpcCoeffs {
 }
 
 impl RpcCoeffs {
-    /// All coefficients and offsets finite, all five scales non-zero, neither denominator
-    /// polynomial identically zero, and the nominal tangent affine invertible.
-    fn is_valid(&self) -> bool {
+    /// Validate coefficients and compute the 1st-order tangent [`Affine2D`] in a single pass.
+    fn validate_and_tangent(&self) -> Result<Affine2D, TiffError> {
         let scalars = [
             self.err_bias,
             self.err_rand,
@@ -902,7 +901,9 @@ impl RpcCoeffs {
             self.height_scale,
         ];
         if !scalars.iter().all(|v| v.is_finite()) {
-            return false;
+            return Err(TiffError::invalid_rpc(
+                "non-finite offset, scale, or error value",
+            ));
         }
         if self.line_scale == 0.0
             || self.samp_scale == 0.0
@@ -910,21 +911,25 @@ impl RpcCoeffs {
             || self.long_scale == 0.0
             || self.height_scale == 0.0
         {
-            return false;
+            return Err(TiffError::invalid_rpc("scale factor is zero"));
         }
         if !self.line_num_coeff.iter().all(|v| v.is_finite())
             || !self.line_den_coeff.iter().all(|v| v.is_finite())
             || !self.samp_num_coeff.iter().all(|v| v.is_finite())
             || !self.samp_den_coeff.iter().all(|v| v.is_finite())
         {
-            return false;
+            return Err(TiffError::invalid_rpc("non-finite polynomial coefficient"));
         }
         let line_den_nz = self.line_den_coeff.iter().any(|&v| v != 0.0);
         let samp_den_nz = self.samp_den_coeff.iter().any(|&v| v != 0.0);
         if !line_den_nz || !samp_den_nz {
-            return false;
+            return Err(TiffError::invalid_rpc(
+                "denominator polynomial is identically zero",
+            ));
         }
-        self.nominal_tangent_affine().is_some()
+        self.nominal_tangent_affine().ok_or(TiffError::invalid_rpc(
+            "tangent affine at model origin is singular",
+        ))
     }
 
     /// 1st-order tangent [`Affine2D`] mapping IFD-0 pixel-corner `(col, row)` -> `(lon, lat)`
@@ -989,13 +994,51 @@ impl Rpc {
     /// [`TiffError::InvalidRpc`] when a value is non-finite, a scale is zero, a denominator
     /// polynomial is identically zero, or the tangent affine at the model origin is singular.
     pub fn new(coeffs: RpcCoeffs) -> Result<Self, TiffError> {
-        if !coeffs.is_valid() {
-            return Err(TiffError::InvalidRpc);
-        }
-        let tangent = coeffs
-            .nominal_tangent_affine()
-            .ok_or(TiffError::InvalidRpc)?;
+        let tangent = coeffs.validate_and_tangent()?;
         Ok(Self { coeffs, tangent })
+    }
+
+    /// Parse and validate a `.RPB` sidecar text file (DigitalGlobe / Maxar / Planet `RPC00B` or
+    /// `RPC00A`) in one call.
+    ///
+    /// Shorthand for [`crate::rpc::parse_rpc_rpb`].
+    ///
+    /// # Errors
+    ///
+    /// [`TiffError::InvalidRpc`] if any required field is missing, unparseable, or fails model
+    /// validation.
+    pub fn from_rpb(text: &str) -> Result<Self, TiffError> {
+        crate::rpc::parse_rpc_rpb(text)
+    }
+
+    /// Parse and validate the 92-double `RPCCoefficientTag` (TIFF tag 50844) layout in one call.
+    ///
+    /// Shorthand for [`crate::rpc::parse_rpc_tag_50844`].
+    ///
+    /// # Errors
+    ///
+    /// [`TiffError::InvalidRpc`] if `vals.len() != 92` or the model fails validation.
+    pub fn from_tag_50844(vals: &[f64], pixel_is_area: bool) -> Result<Self, TiffError> {
+        crate::rpc::parse_rpc_tag_50844(vals, pixel_is_area)
+    }
+
+    /// Parse and validate `GDAL_METADATA` `domain="RPC"` `(name, value)` items in one call.
+    ///
+    /// Shorthand for [`crate::rpc::parse_rpc_gdal_metadata_items`].
+    ///
+    /// # Errors
+    ///
+    /// [`TiffError::InvalidRpc`] if any required item is missing, unparseable, or fails model
+    /// validation.
+    pub fn from_gdal_metadata_items<K, V>(
+        items: impl IntoIterator<Item = (K, V)>,
+        pixel_is_area: bool,
+    ) -> Result<Self, TiffError>
+    where
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        crate::rpc::parse_rpc_gdal_metadata_items(items, pixel_is_area)
     }
 
     /// The validated coefficients.

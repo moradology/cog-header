@@ -14,7 +14,7 @@ fn parse_grid_ifds_with_limits(bytes: &[u8], limits: ParseLimits) -> Result<Vec<
 }
 
 fn is_limit(err: &TiffError, name: &str) -> bool {
-    matches!(err, TiffError::LimitExceeded { limit } if *limit == name)
+    matches!(err, TiffError::LimitExceeded { limit, actual, max } if *limit == name && *actual > *max)
 }
 
 fn grid(w: u32, h: u32, west: f64, north: f64, res: f64) -> GtgGridSpec {

@@ -170,6 +170,7 @@ pub(crate) fn parse_gdal_metadata(
     band_metadata: &mut [Vec<(String, String)>],
     band_descriptions: &mut [String],
     budget: &mut usize,
+    max_limit: usize,
 ) -> Result<(), TiffError> {
     const MAX_META_ITEMS: usize = 256;
     const MAX_META_VALUE_BYTES: usize = 4096;
@@ -232,7 +233,7 @@ pub(crate) fn parse_gdal_metadata(
         if name.eq_ignore_ascii_case("DESCRIPTION") {
             match sample_idx {
                 Some(idx) if idx < band_descriptions.len() => {
-                    charge(budget, val.len())?;
+                    charge(budget, val.len(), max_limit)?;
                     band_descriptions[idx] = val.into_owned();
                 }
                 None => {
@@ -240,7 +241,7 @@ pub(crate) fn parse_gdal_metadata(
                     let mut broadcast = MAX_BROADCAST_DESC_BYTES;
                     for d in band_descriptions.iter_mut() {
                         if d.is_empty() && broadcast >= val.len() {
-                            charge(budget, val.len())?;
+                            charge(budget, val.len(), max_limit)?;
                             *d = val.to_string();
                             broadcast -= val.len();
                         }
@@ -255,6 +256,7 @@ pub(crate) fn parse_gdal_metadata(
             charge(
                 budget,
                 core::mem::size_of::<(String, String)>() + name.len() + val.len(),
+                max_limit,
             )?;
             band_metadata[idx].push((name.into_owned(), val.into_owned()));
             stored_items += 1;
@@ -264,10 +266,16 @@ pub(crate) fn parse_gdal_metadata(
 }
 
 /// Deduct `bytes` from the remaining retained-metadata `budget` before the allocation exists.
-fn charge(budget: &mut usize, bytes: usize) -> Result<(), TiffError> {
-    *budget = budget
-        .checked_sub(bytes)
-        .ok_or(TiffError::limit("max_metadata_bytes"))?;
+fn charge(budget: &mut usize, bytes: usize, max_limit: usize) -> Result<(), TiffError> {
+    let Some(next) = budget.checked_sub(bytes) else {
+        let used = max_limit.saturating_sub(*budget);
+        return Err(TiffError::limit(
+            "max_metadata_bytes",
+            used.saturating_add(bytes) as u64,
+            max_limit as u64,
+        ));
+    };
+    *budget = next;
     Ok(())
 }
 

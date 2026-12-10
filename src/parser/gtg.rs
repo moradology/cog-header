@@ -102,35 +102,39 @@ pub fn parse_grids(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<Grid>, Tiff
             return Err(TiffError::corrupt("cyclic IFD chain"));
         }
         if visited.len() >= limits.max_ifds {
-            return Err(TiffError::limit("max_ifds"));
+            return Err(TiffError::limit(
+                "max_ifds",
+                (visited.len() + 1) as u64,
+                limits.max_ifds as u64,
+            ));
         }
         visited.push(offset);
-        let (entries, next) = parse_ifd_entries(&reader, offset, is_bigtiff)
-            .map_err(|f| f.at(None, offset).into_error())?;
+        let (entries, next) =
+            parse_ifd_entries(&reader, offset, is_bigtiff, limits.max_ifd_entries)
+                .map_err(|f| f.at(None, offset).into_error())?;
         // Chained siblings come after this grid's subtree.
         if chain && next != 0 {
             stack.push((next, parent, true));
         }
-        let mut state = CogParseState::with_budget(
-            limits.max_metadata_bytes,
-            parsed_tag_bytes,
-            total_meta_bytes,
-        );
+        let mut state = CogParseState::with_budget(limits, parsed_tag_bytes, total_meta_bytes);
         let sub_ifds: Vec<u64> = match entries.iter().find(|e| e.tag == TAG_SUB_IFDS) {
             Some(e) => {
                 // Bound visited + pending before materializing or enqueuing any child.
                 let claimed = usize::try_from(e.count).unwrap_or(usize::MAX);
-                if visited
+                let total = visited
                     .len()
                     .saturating_add(stack.len())
-                    .saturating_add(claimed)
-                    > limits.max_ifds
-                {
-                    return Err(TiffError::limit("max_ifds"));
+                    .saturating_add(claimed);
+                if total > limits.max_ifds {
+                    return Err(TiffError::limit(
+                        "max_ifds",
+                        total as u64,
+                        limits.max_ifds as u64,
+                    ));
                 }
                 // The decoded offsets count against the byte budget before they are read.
                 state.charge_tag(e.count, core::mem::size_of::<u64>())?;
-                e.read_typed_vec::<u64>(&reader)
+                e.read_typed_vec::<u64>(&reader, limits.max_tag_array_bytes)
                     .map_err(|f| f.at(Some(TAG_SUB_IFDS), offset).into_error())?
             }
             None => Vec::new(),

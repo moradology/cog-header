@@ -1,13 +1,14 @@
 //! RPC00B / RPC00A metadata parsers: GeoTIFF tag 50844, GDAL `RPC` domain items, and `.RPB`
 //! sidecar text.
 //!
-//! The parsers check syntax only (every required field present and finite where parsed);
-//! [`crate::Rpc::new`] validates the model before an index will accept it.
+//! Each parser validates the resulting camera model via [`Rpc::new`] and returns a validated
+//! [`Rpc`] (ready for [`crate::CogIndex::with_rpc`]) or a descriptive [`TiffError::InvalidRpc`].
 
 #[allow(unused_imports)]
 use crate::prelude::*;
 
-use crate::geo::RpcCoeffs;
+use crate::error::TiffError;
+use crate::geo::{Rpc, RpcCoeffs};
 
 /// RPC00A -> RPC00B permutation: `rpc00b[i] = rpc00a[RPC00A_TO_B[i]]`.
 const RPC00A_TO_B: [usize; 20] = [
@@ -50,11 +51,17 @@ pub fn parse_bool_flag(s: &str) -> bool {
     t.eq_ignore_ascii_case("yes") || t.eq_ignore_ascii_case("true") || t == "1"
 }
 
-/// Parse the 92-double `RPCCoefficientTag` (TIFF tag 50844) layout; `None` unless `vals` has
-/// exactly 92 values.
-pub fn parse_rpc_tag_50844(vals: &[f64], pixel_is_area: bool) -> Option<RpcCoeffs> {
+/// Parse and validate the 92-double `RPCCoefficientTag` (TIFF tag 50844) layout.
+///
+/// # Errors
+///
+/// [`TiffError::InvalidRpc`] unless `vals` has exactly 92 elements and passes [`Rpc::new`]
+/// validation.
+pub fn parse_rpc_tag_50844(vals: &[f64], pixel_is_area: bool) -> Result<Rpc, TiffError> {
     if vals.len() != 92 {
-        return None;
+        return Err(TiffError::invalid_rpc(
+            "RPCCoefficientTag (50844) must have exactly 92 values",
+        ));
     }
     let mut line_num_coeff = [0.0f64; 20];
     let mut line_den_coeff = [0.0f64; 20];
@@ -64,7 +71,7 @@ pub fn parse_rpc_tag_50844(vals: &[f64], pixel_is_area: bool) -> Option<RpcCoeff
     line_den_coeff.copy_from_slice(&vals[32..52]);
     samp_num_coeff.copy_from_slice(&vals[52..72]);
     samp_den_coeff.copy_from_slice(&vals[72..92]);
-    Some(RpcCoeffs {
+    Rpc::new(RpcCoeffs {
         err_bias: vals[0],
         err_rand: vals[1],
         line_off: vals[2],
@@ -116,71 +123,108 @@ impl RpcBuilder {
         parse_scalar: fn(&str) -> Option<f64>,
         parse_list: fn(&str) -> Option<[f64; 20]>,
     ) {
-        let key = key.to_ascii_uppercase();
+        if key.len() > 24 || !key.is_ascii() {
+            return;
+        }
+        let mut upper_buf = [0u8; 24];
+        for (dst, &src) in upper_buf.iter_mut().zip(key.as_bytes()) {
+            *dst = src.to_ascii_uppercase();
+        }
+        let upper = &upper_buf[..key.len()];
         let other_format = if rpb {
-            key.starts_with("SAMPLE_") || key.starts_with("LON_")
+            upper.starts_with(b"SAMPLE_") || upper.starts_with(b"LON_")
         } else {
-            !key.contains('_')
+            !upper.contains(&b'_')
         };
         if other_format {
             return;
         }
-        match key.as_str() {
-            "ERR_BIAS" | "ERRBIAS" => {
+        match upper {
+            b"ERR_BIAS" | b"ERRBIAS" => {
                 if let Some(v) = parse_scalar(raw_val) {
                     self.err_bias = v;
                 }
             }
-            "ERR_RAND" | "ERRRAND" => {
+            b"ERR_RAND" | b"ERRRAND" => {
                 if let Some(v) = parse_scalar(raw_val) {
                     self.err_rand = v;
                 }
             }
-            "LINE_OFF" | "LINEOFFSET" => self.line_off = parse_scalar(raw_val),
-            "SAMP_OFF" | "SAMPLE_OFF" | "SAMPOFFSET" => self.samp_off = parse_scalar(raw_val),
-            "LAT_OFF" | "LATOFFSET" => self.lat_off = parse_scalar(raw_val),
-            "LONG_OFF" | "LON_OFF" | "LONGOFFSET" => self.long_off = parse_scalar(raw_val),
-            "HEIGHT_OFF" | "HEIGHTOFFSET" => self.height_off = parse_scalar(raw_val),
-            "LINE_SCALE" | "LINESCALE" => self.line_scale = parse_scalar(raw_val),
-            "SAMP_SCALE" | "SAMPLE_SCALE" | "SAMPSCALE" => self.samp_scale = parse_scalar(raw_val),
-            "LAT_SCALE" | "LATSCALE" => self.lat_scale = parse_scalar(raw_val),
-            "LONG_SCALE" | "LON_SCALE" | "LONGSCALE" => self.long_scale = parse_scalar(raw_val),
-            "HEIGHT_SCALE" | "HEIGHTSCALE" => self.height_scale = parse_scalar(raw_val),
-            "LINE_NUM_COEFF" | "LINENUMCOEF" => self.line_num_coeff = parse_list(raw_val),
-            "LINE_DEN_COEFF" | "LINEDENCOEF" => self.line_den_coeff = parse_list(raw_val),
-            "SAMP_NUM_COEFF" | "SAMPLE_NUM_COEFF" | "SAMPNUMCOEF" => {
+            b"LINE_OFF" | b"LINEOFFSET" => self.line_off = parse_scalar(raw_val),
+            b"SAMP_OFF" | b"SAMPLE_OFF" | b"SAMPOFFSET" => self.samp_off = parse_scalar(raw_val),
+            b"LAT_OFF" | b"LATOFFSET" => self.lat_off = parse_scalar(raw_val),
+            b"LONG_OFF" | b"LON_OFF" | b"LONGOFFSET" => self.long_off = parse_scalar(raw_val),
+            b"HEIGHT_OFF" | b"HEIGHTOFFSET" => self.height_off = parse_scalar(raw_val),
+            b"LINE_SCALE" | b"LINESCALE" => self.line_scale = parse_scalar(raw_val),
+            b"SAMP_SCALE" | b"SAMPLE_SCALE" | b"SAMPSCALE" => {
+                self.samp_scale = parse_scalar(raw_val);
+            }
+            b"LAT_SCALE" | b"LATSCALE" => self.lat_scale = parse_scalar(raw_val),
+            b"LONG_SCALE" | b"LON_SCALE" | b"LONGSCALE" => self.long_scale = parse_scalar(raw_val),
+            b"HEIGHT_SCALE" | b"HEIGHTSCALE" => self.height_scale = parse_scalar(raw_val),
+            b"LINE_NUM_COEFF" | b"LINENUMCOEF" => self.line_num_coeff = parse_list(raw_val),
+            b"LINE_DEN_COEFF" | b"LINEDENCOEF" => self.line_den_coeff = parse_list(raw_val),
+            b"SAMP_NUM_COEFF" | b"SAMPLE_NUM_COEFF" | b"SAMPNUMCOEF" => {
                 self.samp_num_coeff = parse_list(raw_val);
             }
-            "SAMP_DEN_COEFF" | "SAMPLE_DEN_COEFF" | "SAMPDENCOEF" => {
+            b"SAMP_DEN_COEFF" | b"SAMPLE_DEN_COEFF" | b"SAMPDENCOEF" => {
                 self.samp_den_coeff = parse_list(raw_val);
             }
             _ => {}
         }
     }
 
-    fn finish(self, pixel_is_area: bool, is_rpc00a: bool) -> Option<RpcCoeffs> {
-        let mut ln = self.line_num_coeff?;
-        let mut ld = self.line_den_coeff?;
-        let mut sn = self.samp_num_coeff?;
-        let mut sd = self.samp_den_coeff?;
+    fn finish(self, pixel_is_area: bool, is_rpc00a: bool) -> Result<Rpc, TiffError> {
+        let mut ln = self
+            .line_num_coeff
+            .ok_or(TiffError::invalid_rpc("missing or invalid LINE_NUM_COEFF"))?;
+        let mut ld = self
+            .line_den_coeff
+            .ok_or(TiffError::invalid_rpc("missing or invalid LINE_DEN_COEFF"))?;
+        let mut sn = self
+            .samp_num_coeff
+            .ok_or(TiffError::invalid_rpc("missing or invalid SAMP_NUM_COEFF"))?;
+        let mut sd = self
+            .samp_den_coeff
+            .ok_or(TiffError::invalid_rpc("missing or invalid SAMP_DEN_COEFF"))?;
         if is_rpc00a {
             for coeffs in [&mut ln, &mut ld, &mut sn, &mut sd] {
                 permute_rpc00a_to_b(coeffs);
             }
         }
-        Some(RpcCoeffs {
+        Rpc::new(RpcCoeffs {
             err_bias: self.err_bias,
             err_rand: self.err_rand,
-            line_off: self.line_off?,
-            samp_off: self.samp_off?,
-            lat_off: self.lat_off?,
-            long_off: self.long_off?,
-            height_off: self.height_off?,
-            line_scale: self.line_scale?,
-            samp_scale: self.samp_scale?,
-            lat_scale: self.lat_scale?,
-            long_scale: self.long_scale?,
-            height_scale: self.height_scale?,
+            line_off: self
+                .line_off
+                .ok_or(TiffError::invalid_rpc("missing or invalid LINE_OFF"))?,
+            samp_off: self
+                .samp_off
+                .ok_or(TiffError::invalid_rpc("missing or invalid SAMP_OFF"))?,
+            lat_off: self
+                .lat_off
+                .ok_or(TiffError::invalid_rpc("missing or invalid LAT_OFF"))?,
+            long_off: self
+                .long_off
+                .ok_or(TiffError::invalid_rpc("missing or invalid LONG_OFF"))?,
+            height_off: self
+                .height_off
+                .ok_or(TiffError::invalid_rpc("missing or invalid HEIGHT_OFF"))?,
+            line_scale: self
+                .line_scale
+                .ok_or(TiffError::invalid_rpc("missing or invalid LINE_SCALE"))?,
+            samp_scale: self
+                .samp_scale
+                .ok_or(TiffError::invalid_rpc("missing or invalid SAMP_SCALE"))?,
+            lat_scale: self
+                .lat_scale
+                .ok_or(TiffError::invalid_rpc("missing or invalid LAT_SCALE"))?,
+            long_scale: self
+                .long_scale
+                .ok_or(TiffError::invalid_rpc("missing or invalid LONG_SCALE"))?,
+            height_scale: self
+                .height_scale
+                .ok_or(TiffError::invalid_rpc("missing or invalid HEIGHT_SCALE"))?,
             line_num_coeff: ln,
             line_den_coeff: ld,
             samp_num_coeff: sn,
@@ -190,15 +234,28 @@ impl RpcBuilder {
     }
 }
 
-/// Parse `GDAL_METADATA` (tag 42112) `domain="RPC"` `(name, value)` items; `None` when a
-/// required item is missing or unparseable.
-pub fn parse_rpc_gdal_metadata_items(
-    items: &[(&str, &str)],
+/// Parse and validate `GDAL_METADATA` (tag 42112) `domain="RPC"` `(name, value)` items.
+///
+/// Accepts any iterator of `(K, V)` pairs where `K: AsRef<str>` and `V: AsRef<str>` (such as
+/// arrays, slices via `.iter().copied()`, maps, or `(String, String)` iterators) without
+/// intermediate allocation.
+///
+/// # Errors
+///
+/// [`TiffError::InvalidRpc`] when a required item is missing, unparseable, or fails [`Rpc::new`]
+/// validation.
+pub fn parse_rpc_gdal_metadata_items<K, V>(
+    items: impl IntoIterator<Item = (K, V)>,
     mut pixel_is_area: bool,
-) -> Option<RpcCoeffs> {
+) -> Result<Rpc, TiffError>
+where
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
     let mut b = RpcBuilder::default();
-    for &(name, val) in items {
-        let v_trim = val.trim();
+    for (name, val) in items {
+        let name = name.as_ref();
+        let v_trim = val.as_ref().trim();
         if name.eq_ignore_ascii_case("RPC_PIXEL_IS_AREA") {
             pixel_is_area = parse_bool_flag(v_trim);
         } else {
@@ -214,9 +271,14 @@ pub fn parse_rpc_gdal_metadata_items(
     b.finish(pixel_is_area, false)
 }
 
-/// Parse a `.RPB` sidecar text file (DigitalGlobe / Maxar / Planet `RPC00B` or `RPC00A`);
-/// `None` when a required field is missing or unparseable.
-pub fn parse_rpc_rpb(text: &str) -> Option<RpcCoeffs> {
+/// Parse and validate a `.RPB` sidecar text file (DigitalGlobe / Maxar / Planet `RPC00B` or
+/// `RPC00A`).
+///
+/// # Errors
+///
+/// [`TiffError::InvalidRpc`] when a required field is missing, unparseable, or fails [`Rpc::new`]
+/// validation.
+pub fn parse_rpc_rpb(text: &str) -> Result<Rpc, TiffError> {
     let mut is_rpc00a = false;
     let mut b = RpcBuilder::default();
 

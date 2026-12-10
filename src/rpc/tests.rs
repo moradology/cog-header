@@ -60,37 +60,46 @@ fn parses_tag_50844_and_rejects_zero_scale() {
     v.extend_from_slice(&rpc.samp_den_coeff);
     assert_eq!(v.len(), 92);
 
-    let parsed = parse_rpc_tag_50844(&v, false).expect("92 doubles");
-    assert_eq!(parsed, rpc);
-    let valid = Rpc::new(parsed).expect("valid RPC");
+    let valid = parse_rpc_tag_50844(&v, false).expect("92 doubles");
+    assert_eq!(valid.coeffs(), &rpc);
     let (rx, ry) = valid.deg_per_px();
     assert!((rx - 1e-4).abs() < 1e-12);
     assert!((ry - 1e-4).abs() < 1e-12);
-    assert_eq!(valid.coeffs(), &rpc);
     assert!(valid.tangent_affine().invert().is_some());
-    assert_eq!(parse_rpc_tag_50844(&v[..91], false), None);
+    assert!(matches!(
+        parse_rpc_tag_50844(&v[..91], false),
+        Err(TiffError::InvalidRpc { reason }) if reason.contains("92")
+    ));
 
-    let rejected = |vals: &[f64]| {
-        let coeffs = parse_rpc_tag_50844(vals, false).expect("92 doubles");
-        Rpc::new(coeffs) == Err(TiffError::InvalidRpc)
+    let rejected_reason = |vals: &[f64]| -> &'static str {
+        match parse_rpc_tag_50844(vals, false) {
+            Err(TiffError::InvalidRpc { reason }) => reason,
+            other => panic!("expected InvalidRpc, got {other:?}"),
+        }
     };
     // Zero-filled 92-double array (like sweep40_mm1) must be rejected cleanly
-    assert!(rejected(&[0.0; 92]));
+    assert_eq!(rejected_reason(&[0.0; 92]), "scale factor is zero");
 
     // Zero height_scale must be rejected
     let mut bad_h = v.clone();
     bad_h[11] = 0.0;
-    assert!(rejected(&bad_h));
+    assert_eq!(rejected_reason(&bad_h), "scale factor is zero");
 
     // NaN coefficient must be rejected
     let mut bad_nan = v.clone();
     bad_nan[12] = f64::NAN;
-    assert!(rejected(&bad_nan));
+    assert_eq!(
+        rejected_reason(&bad_nan),
+        "non-finite polynomial coefficient"
+    );
 
     // A singular tangent (no sample derivative) must be rejected
     let mut singular = v.clone();
     singular[52 + 1] = 0.0;
-    assert!(rejected(&singular));
+    assert_eq!(
+        rejected_reason(&singular),
+        "tangent affine at model origin is singular"
+    );
 }
 
 #[test]
@@ -118,11 +127,19 @@ BEGIN_GROUP = IMAGE
 END_GROUP = IMAGE
 END;
 "#;
-    let parsed = parse_rpc_rpb(rpb_b).expect("valid RPC00B RPB");
-    assert_eq!(parsed, sample_rpc00b());
+    let parsed = Rpc::from_rpb(rpb_b).expect("valid RPC00B RPB");
+    assert_eq!(parsed.coeffs(), &sample_rpc00b());
     // GDAL-metadata-only spellings are not RPB keys, as in GDAL.
     let with_gdal_key = rpb_b.replace("END_GROUP", "LON_OFF = 5.0;\nEND_GROUP");
-    assert_eq!(parse_rpc_rpb(&with_gdal_key), Some(sample_rpc00b()));
+    assert_eq!(
+        parse_rpc_rpb(&with_gdal_key).unwrap().coeffs(),
+        &sample_rpc00b()
+    );
+    // Missing field reports which field is missing.
+    assert!(matches!(
+        parse_rpc_rpb("lineOffset = 500;"),
+        Err(TiffError::InvalidRpc { reason }) if reason.contains("LINE_NUM_COEFF")
+    ));
     // ...and RPB camelCase spellings are not GDAL metadata keys.
     let want = sample_rpc00b();
     let coef = |c: &[f64; 20]| c.iter().map(f64::to_string).collect::<Vec<_>>().join(" ");
@@ -147,7 +164,12 @@ END;
         ("SAMP_DEN_COEFF", &sd),
         ("longOffset", "5"),
     ];
-    assert_eq!(parse_rpc_gdal_metadata_items(&items, false), Some(want));
+    assert_eq!(
+        parse_rpc_gdal_metadata_items(items, false)
+            .unwrap()
+            .coeffs(),
+        &want
+    );
 
     // RPC00A puts PLH at index 7, L^2 at 8, L^2P at 12, LP^2 at 14, L^2H at 13, LH^2 at 17, P^2H at 16, PH^2 at 18
     let rpb_a = r#"
@@ -162,8 +184,8 @@ BEGIN_GROUP = IMAGE
 END_GROUP = IMAGE
 "#;
     let parsed_a = parse_rpc_rpb(rpb_a).expect("valid RPC00A RPB");
-    assert_eq!(parsed_a.line_num_coeff[7], 0.22); // L^2
-    assert_eq!(parsed_a.line_num_coeff[10], 0.77); // PLH
-    assert_eq!(parsed_a.line_num_coeff[12], 0.55); // LP^2
-    assert_eq!(parsed_a.line_num_coeff[14], 0.44); // L^2P
+    assert_eq!(parsed_a.coeffs().line_num_coeff[7], 0.22); // L^2
+    assert_eq!(parsed_a.coeffs().line_num_coeff[10], 0.77); // PLH
+    assert_eq!(parsed_a.coeffs().line_num_coeff[12], 0.55); // LP^2
+    assert_eq!(parsed_a.coeffs().line_num_coeff[14], 0.44); // L^2P
 }

@@ -146,9 +146,17 @@ fn tiff_error_kind_classifies_every_variant() {
             },
             ErrorKind::Incomplete,
         ),
-        (TiffError::InvalidHeader, ErrorKind::Corrupt),
+        (
+            TiffError::InvalidHeader { bytes: [0; 8] },
+            ErrorKind::Corrupt,
+        ),
         (TiffError::corrupt("IFD cycle"), ErrorKind::Corrupt),
-        (TiffError::InvalidRpc, ErrorKind::Corrupt),
+        (
+            TiffError::InvalidRpc {
+                reason: "scale factor is zero",
+            },
+            ErrorKind::Corrupt,
+        ),
         (
             Unsupported::SampleFormat {
                 format: 9,
@@ -166,14 +174,20 @@ fn tiff_error_kind_classifies_every_variant() {
             .into(),
             ErrorKind::Unsupported,
         ),
-        (Unsupported::YCbCr.into(), ErrorKind::Unsupported),
+        (
+            Unsupported::YCbCr {
+                reason: "chroma subsampling other than 1x1",
+            }
+            .into(),
+            ErrorKind::Unsupported,
+        ),
         (Unsupported::NotTiled.into(), ErrorKind::Unsupported),
         (Unsupported::TooFewGcps(2).into(), ErrorKind::Unsupported),
         (
             Unsupported::HeterogeneousBands.into(),
             ErrorKind::Unsupported,
         ),
-        (TiffError::limit("max_ifds"), ErrorKind::LimitExceeded),
+        (TiffError::limit("max_ifds", 5, 4), ErrorKind::LimitExceeded),
         (
             TiffError::TileOutOfRange {
                 tx: 4,

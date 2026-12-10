@@ -9,7 +9,16 @@ fn unlimited() -> usize {
 fn parse_gdal_scale_offset(xml: &str, scales: &mut [f64], offsets: &mut [f64]) {
     let mut meta = vec![Vec::new(); scales.len()];
     let mut desc = vec![String::new(); scales.len()];
-    parse_gdal_metadata(xml, scales, offsets, &mut meta, &mut desc, &mut unlimited()).unwrap();
+    parse_gdal_metadata(
+        xml,
+        scales,
+        offsets,
+        &mut meta,
+        &mut desc,
+        &mut unlimited(),
+        usize::MAX,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -47,6 +56,7 @@ fn oversized_gdal_metadata_name_is_skipped() {
         &mut meta,
         &mut desc,
         &mut unlimited(),
+        usize::MAX,
     )
     .unwrap();
     assert_eq!(meta[0], vec![("ok".to_string(), "y".to_string())]);
@@ -78,6 +88,7 @@ fn gdal_metadata_unescapes_gdal_double_escaped_values() {
         &mut meta,
         &mut desc,
         &mut unlimited(),
+        usize::MAX,
     )
     .unwrap();
 
@@ -115,6 +126,7 @@ fn gdal_metadata_unescapes_single_escaped_numeric_and_attribute_entities() {
         &mut meta,
         &mut desc,
         &mut unlimited(),
+        usize::MAX,
     )
     .unwrap();
 
@@ -147,6 +159,7 @@ fn gdal_metadata_malformed_entities_pass_through_safely() {
         &mut meta,
         &mut desc,
         &mut unlimited(),
+        usize::MAX,
     )
     .unwrap();
 

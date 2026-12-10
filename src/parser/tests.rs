@@ -10,7 +10,7 @@ fn is_corrupt(err: &TiffError, msg: &str) -> bool {
 }
 
 fn is_limit(err: &TiffError, name: &str) -> bool {
-    matches!(err, TiffError::LimitExceeded { limit } if *limit == name)
+    matches!(err, TiffError::LimitExceeded { limit, actual, max } if *limit == name && *actual > *max)
 }
 
 fn level(index: &CogIndex, i: usize) -> &Ifd {
@@ -281,7 +281,10 @@ fn parses_rpc_tag_50844_and_gdal_metadata_rpc_domain() {
     // A singular model cannot even be constructed, so it can never reach an index.
     let mut singular = rpc.coeffs().clone();
     singular.samp_num_coeff[1] = 0.0;
-    assert_eq!(Rpc::new(singular), Err(TiffError::InvalidRpc));
+    assert!(matches!(
+        crate::Rpc::new(singular),
+        Err(TiffError::InvalidRpc { reason }) if reason.contains("singular")
+    ));
 
     let index = index.with_rpc(rpc.clone()).expect("attach valid RPC");
     assert_eq!(index.georef(), GeorefSource::Rpc);
@@ -669,15 +672,25 @@ fn read_typed_vec_handles_le_be_and_width_conversions() {
             bo,
         };
 
+        let max_bytes = ParseLimits::default().max_tag_array_bytes;
         let e_u16 = TagEntry {
             tag: TAG_BITS_PER_SAMPLE,
             ty: TYPE_SHORT,
             count: 2,
             value_offset: off_u16,
         };
-        assert_eq!(e_u16.read_typed_vec::<u16>(&r).unwrap(), vec![7, 42]);
-        assert_eq!(e_u16.read_typed_vec::<u32>(&r).unwrap(), vec![7, 42]);
-        assert_eq!(e_u16.read_typed_vec::<u64>(&r).unwrap(), vec![7, 42]);
+        assert_eq!(
+            e_u16.read_typed_vec::<u16>(&r, max_bytes).unwrap(),
+            vec![7, 42]
+        );
+        assert_eq!(
+            e_u16.read_typed_vec::<u32>(&r, max_bytes).unwrap(),
+            vec![7, 42]
+        );
+        assert_eq!(
+            e_u16.read_typed_vec::<u64>(&r, max_bytes).unwrap(),
+            vec![7, 42]
+        );
 
         let e_u32 = TagEntry {
             tag: TAG_TILE_OFFSETS,
@@ -686,11 +699,11 @@ fn read_typed_vec_handles_le_be_and_width_conversions() {
             value_offset: off_u32,
         };
         assert_eq!(
-            e_u32.read_typed_vec::<u32>(&r).unwrap(),
+            e_u32.read_typed_vec::<u32>(&r, max_bytes).unwrap(),
             vec![100_000, 200_000]
         );
         assert_eq!(
-            e_u32.read_typed_vec::<u64>(&r).unwrap(),
+            e_u32.read_typed_vec::<u64>(&r, max_bytes).unwrap(),
             vec![100_000, 200_000]
         );
 
@@ -701,11 +714,11 @@ fn read_typed_vec_handles_le_be_and_width_conversions() {
             value_offset: off_u64,
         };
         assert_eq!(
-            e_u64.read_typed_vec::<u64>(&r).unwrap(),
+            e_u64.read_typed_vec::<u64>(&r, max_bytes).unwrap(),
             vec![500, u32::MAX as u64 + 1]
         );
         assert!(matches!(
-            e_u64.read_typed_vec::<u32>(&r),
+            e_u64.read_typed_vec::<u32>(&r, max_bytes),
             Err(Fault::Error(TiffError::Corrupt {
                 what: "tile byte count exceeds u32",
                 ..
@@ -718,7 +731,10 @@ fn read_typed_vec_handles_le_be_and_width_conversions() {
             count: 2,
             value_offset: off_f64,
         };
-        assert_eq!(e_f64.read_typed_vec::<f64>(&r).unwrap(), vec![1.5, -2.25]);
+        assert_eq!(
+            e_f64.read_typed_vec::<f64>(&r, max_bytes).unwrap(),
+            vec![1.5, -2.25]
+        );
     }
 }
 
@@ -1204,23 +1220,27 @@ fn parse_cog_rejects_unsupported_predictor_for_sample_type() {
 
 #[test]
 fn parse_cog_rejects_truncated_header_and_invalid_magic_but_reports_unknown_compression() {
-    // Truncated headers -> Truncated
-    for truncated in [
-        &[][..],
-        b"II",
-        b"II\x2a\x00",
-        b"II\x2a\x00\x08\x00\x00",
-        b"II\x2b\x00\x08\x00\x00\x00\x10\x00", // truncated BigTIFF (10 < 16 bytes)
+    // Truncated headers -> Truncated with exact required header length (8 for Classic, 16 for BigTIFF).
+    for (truncated, expected_required) in [
+        (&[][..], 8u64),
+        (b"II", 8),
+        (b"II\x2a\x00", 8),
+        (b"II\x2a\x00\x08\x00\x00", 8),
+        (b"II\x2b\x00\x08\x00\x00\x00\x10\x00", 16), // truncated BigTIFF (10 < 16 bytes)
     ] {
         let err = parse_cog(truncated).unwrap_err();
-        assert!(
-            matches!(err, TiffError::Truncated { .. }),
+        assert_eq!(
+            err,
+            TiffError::Truncated {
+                required: expected_required,
+                available: truncated.len() as u64,
+            },
             "expected Truncated for len={}, got {err:?}",
             truncated.len()
         );
     }
 
-    // Invalid byte order, magic, or BigTIFF header fields -> InvalidHeader
+    // Invalid byte order, magic, or BigTIFF header fields -> InvalidHeader carrying first 8 bytes.
     let bad_headers: &[&[u8]] = &[
         b"XX\x2a\x00\x08\x00\x00\x00", // bad byte order
         b"II\x63\x00\x08\x00\x00\x00", // bad LE magic (99)
@@ -1230,8 +1250,11 @@ fn parse_cog_rejects_truncated_header_and_invalid_magic_but_reports_unknown_comp
     ];
     for hdr in bad_headers {
         let err = parse_cog(hdr).unwrap_err();
-        assert!(
-            matches!(err, TiffError::InvalidHeader),
+        assert_eq!(
+            err,
+            TiffError::InvalidHeader {
+                bytes: hdr[..8].try_into().unwrap(),
+            },
             "expected InvalidHeader for {hdr:?}, got {err:?}"
         );
     }
@@ -1393,9 +1416,15 @@ fn uncompressed_ycbcr_1x1_parses_and_rejects_unsupported_subsampling() {
 
     // 2. Uncompressed YCbCr with explicit 2x2 subsampling OR omitted tag (default [2, 2]) is rejected.
     let tiff_2x2 = build_ycbcr_tiff(1, Some([2, 2]), &ycbcr_pixels);
-    assert_eq!(parse_cog(&tiff_2x2), Err(Unsupported::YCbCr.into()));
+    assert!(matches!(
+        parse_cog(&tiff_2x2),
+        Err(TiffError::Unsupported(Unsupported::YCbCr { reason })) if reason.contains("subsampling")
+    ));
     let tiff_default = build_ycbcr_tiff(1, None, &ycbcr_pixels);
-    assert_eq!(parse_cog(&tiff_default), Err(Unsupported::YCbCr.into()));
+    assert!(matches!(
+        parse_cog(&tiff_default),
+        Err(TiffError::Unsupported(Unsupported::YCbCr { reason })) if reason.contains("subsampling")
+    ));
 
     // 3. JPEG YCbCr with omitted/2x2 subsampling continues to parse cleanly.
     let tiff_jpeg = build_ycbcr_tiff(7, Some([2, 2]), &ycbcr_pixels);
@@ -1462,7 +1491,10 @@ fn uncompressed_ycbcr_1x1_parses_reference_black_white_and_coefficients() {
     // Degenerate ReferenceBlackWhite (refWhite <= refBlack) is cleanly rejected.
     let bad_rbw = [(16, 1), (16, 1), (128, 1), (240, 1), (128, 1), (240, 1)];
     let bad_tiff = build_ycbcr_with_tags(&[16, 128, 128, 235, 128, 128], None, Some(bad_rbw));
-    assert_eq!(parse_cog(&bad_tiff), Err(Unsupported::YCbCr.into()));
+    assert!(matches!(
+        parse_cog(&bad_tiff),
+        Err(TiffError::Unsupported(Unsupported::YCbCr { reason })) if reason.contains("ReferenceBlackWhite")
+    ));
 }
 
 #[test]
@@ -1498,7 +1530,8 @@ fn abbreviated_jpeg_tables_retained_bytes_match_metadata_budget_accounting() {
         bo: ByteOrder::Little,
     };
     let (parsed_entries, _next_ifd) =
-        parse_ifd_entries(&reader, 8, false).expect("parse IFD entries");
+        parse_ifd_entries(&reader, 8, false, ParseLimits::default().max_ifd_entries)
+            .expect("parse IFD entries");
     let limits = ParseLimits::default();
     let mut exact_state = CogParseState::new(&limits);
     exact_state.total_meta_bytes = limits.max_metadata_bytes - expected_retained;
@@ -1566,7 +1599,13 @@ fn full_res_offset_and_nodata_come_from_the_image_when_ifd0_is_a_mask() {
         backing: Backing::Contiguous(&tiff),
         bo: ByteOrder::Little,
     };
-    let (entries, _) = parse_ifd_entries(&reader, idx.full_res().offset(), false).unwrap();
+    let (entries, _) = parse_ifd_entries(
+        &reader,
+        idx.full_res().offset(),
+        false,
+        ParseLimits::default().max_ifd_entries,
+    )
+    .unwrap();
     assert!(entries.iter().any(|e| e.tag == TAG_GDAL_NODATA));
     assert!(!entries.iter().any(|e| e.tag == TAG_NEW_SUBFILE_TYPE));
 }
@@ -1694,7 +1733,7 @@ fn with_rpc_leaves_transforms_alone_on_affine_and_replaces_them_otherwise() {
     v[32] = 1.0;
     v[52 + 1] = 1.0;
     v[72] = 1.0;
-    let rpc = Rpc::new(crate::rpc::parse_rpc_tag_50844(&v, false).unwrap()).unwrap();
+    let rpc = crate::rpc::parse_rpc_tag_50844(&v, false).unwrap();
 
     // Ungeoreferenced with an overview: every level gets the scaled tangent.
     let buf = RawTiffBuilder::new(8, 8)
@@ -1756,7 +1795,7 @@ fn with_rpc_rejects_a_singular_overview_without_partial_update() {
     v[32] = 1.0;
     v[52 + 1] = 1.0;
     v[72] = 1.0;
-    let rpc = Rpc::new(crate::rpc::parse_rpc_tag_50844(&v, false).unwrap()).unwrap();
+    let rpc = crate::rpc::parse_rpc_tag_50844(&v, false).unwrap();
 
     let mut base = crate::fixture::IfdBuilder::new(1, 1)
         .pixel_to_crs(None)
@@ -1770,10 +1809,10 @@ fn with_rpc_rejects_a_singular_overview_without_partial_update() {
         .georef(GeorefSource::None)
         .build();
     let snapshot = index.clone();
-    assert_eq!(
-        index.clone().with_rpc(rpc).unwrap_err(),
-        TiffError::InvalidRpc
-    );
+    assert!(matches!(
+        index.clone().with_rpc(rpc),
+        Err(TiffError::InvalidRpc { reason }) if reason.contains("singular")
+    ));
     // `with_rpc` consumed only the clone; the original is untouched by construction.
     assert_eq!(index, snapshot);
 }
@@ -1847,7 +1886,8 @@ fn index_finalization_charges_per_band_bytes() {
         backing: Backing::Contiguous(&buf),
         bo: ByteOrder::Little,
     };
-    let (entries, _) = parse_ifd_entries(&reader, 8, false).unwrap();
+    let (entries, _) =
+        parse_ifd_entries(&reader, 8, false, ParseLimits::default().max_ifd_entries).unwrap();
     let need = 3 * core::mem::size_of::<OwnedBand>();
     let limits = ParseLimits::default();
 
