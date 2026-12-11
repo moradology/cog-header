@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -11,11 +12,12 @@ env:
 
 jobs:
   ci:
+    if: matrix.os != 'ubuntu-24.04-arm' || github.event_name == 'workflow_dispatch'
     name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        os: [thales, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +38,7 @@ jobs:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
 
   wasm:
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -47,7 +49,7 @@ jobs:
       - run: cargo check --target wasm32-unknown-unknown --no-default-features
 
   msrv:
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
@@ -58,7 +60,7 @@ jobs:
       - run: cargo test --doc --no-default-features
 
   package:
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -66,7 +68,7 @@ jobs:
       - run: cargo package
 
   fuzz-smoke:
-    runs-on: ubuntu-latest
+    runs-on: thales
     strategy:
       fail-fast: false
       matrix:
@@ -91,7 +93,7 @@ jobs:
 
   semver:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
         with:

@@ -12,7 +12,7 @@ env:
 jobs:
   differential:
     name: differential (GDAL 3.12.2 / libtiff via rasterio 1.5.2, tifffile 2026.11.26)
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
