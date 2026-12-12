@@ -72,3 +72,15 @@ fn open(fetch: impl Fn(ByteRange) -> Vec<u8>) -> Result<CogIndex, TiffError> {
 python3 fuzz/gen_seeds.py   # regenerate seeds (Classic/BigTIFF, II/MM, nested SubIFDs)
 cargo +nightly fuzz run grid_ifd_graph fuzz/corpus/grid_ifd_graph fuzz/seeds/grid_ifd_graph
 ```
+
+## Release verification
+
+Run the [oracle workflow](https://github.com/moradology/cog-header/actions/workflows/oracle.yml)
+manually on the candidate revision before tagging. Require a successful
+**Verify release candidate** job on that same commit and its `v*` tag before
+publishing. The job requires the independent comparison to pass and runs
+`cargo publish --dry-run`. It does not publish.
+
+Keep reference versions pinned and inputs reproducible. When updating a
+reference, review fixture differences and document any tolerance or intentional
+deviation alongside the comparison.
