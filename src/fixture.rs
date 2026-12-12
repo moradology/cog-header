@@ -151,10 +151,11 @@ impl CogIndexBuilder {
         Self {
             full_res,
             overviews: Vec::new(),
-            geo_keys: GeoKeys {
-                model_type: Some(1),
-                projected_cs_type: Some(3857),
-                ..GeoKeys::default()
+            geo_keys: {
+                let mut keys = GeoKeys::default();
+                keys.model_type = Some(1);
+                keys.projected_cs_type = Some(3857);
+                keys
             },
             georef: GeorefSource::Affine,
         }

@@ -47,6 +47,18 @@ fn common(out: &mut Fields, index: &CogIndex) {
 fn actual_cog(index: &CogIndex) -> Fields {
     let mut o = Fields::new();
     common(&mut o, index);
+    let keys = index.geo_keys();
+    for (name, value) in [
+        ("GTModelTypeGeoKey", keys.model_type),
+        ("GTRasterTypeGeoKey", keys.raster_type),
+        ("GeographicTypeGeoKey", keys.geographic_type),
+        ("ProjectedCSTypeGeoKey", keys.projected_cs_type),
+    ] {
+        o.insert(
+            name.into(),
+            value.map_or_else(|| "none".into(), |v| v.to_string()),
+        );
+    }
     o.insert("levels".into(), index.levels().len().to_string());
     o.insert(
         "georef".into(),

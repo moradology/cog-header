@@ -2,7 +2,12 @@
 
 **Zero-unsafe, sans-IO parser for Classic TIFF, BigTIFF, and Cloud Optimized GeoTIFF (COG) headers.** Reads IFDs, overviews, internal masks, GeoKeys, GCPs, GDAL metadata XML, PROJ GeoTIFF grids (`gtg`), and RPC00B (tag 50844 and `.RPB` sidecars), and tells you the exact byte range of every tile. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-Dependencies are `pure-proj-sensor` (requires read access to the private pure-proj repository until published), `thiserror` and `libm` (float math, used only without `std`). `unsafe_code` is forbidden. `no_std + alloc` with the default `std` feature disabled; builds for `wasm32-unknown-unknown`; MSRV 1.88. Not yet published to crates.io.
+Dependencies are `pure-proj-core`, `pure-proj-sensor` (requires read access to the private pure-proj repository until published), `thiserror` and `libm` (float math, used only without `std`). `unsafe_code` is forbidden. `no_std + alloc` with the default `std` feature disabled; builds for `wasm32-unknown-unknown`; MSRV 1.88. Not yet published to crates.io.
+
+In 0.2, `cog_header::Affine2D` and `cog_header::GeoKeys` are re-exports
+from `pure-proj-core`. The affine uses the same normalized determinant
+threshold as before. Consumers depending on both packages can now pass
+their shared types directly when using the same revision.
 
 ## Why it exists
 

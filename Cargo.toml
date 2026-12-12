@@ -1,6 +1,6 @@
 [package]
 name = "cog-header"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -18,7 +18,8 @@ default = ["std"]
 std = ["thiserror/std", "pure-proj-sensor/std"]
 
 [dependencies]
-pure-proj-sensor = { git = "ssh://git@github.com/moradology/pure-proj.git", rev = "220560f2138dfe0300674bd3aa5e82e7907e1d5e", version = "0.1", default-features = false }
+pure-proj-core = { git = "ssh://git@github.com/moradology/pure-proj.git", rev = "635134fea599241382cda512db0f0da07c91bf15", version = "0.1", default-features = false }
+pure-proj-sensor = { git = "ssh://git@github.com/moradology/pure-proj.git", rev = "635134fea599241382cda512db0f0da07c91bf15", version = "0.1", default-features = false }
 thiserror = { version = "2", default-features = false }
 libm = "0.2"
 
