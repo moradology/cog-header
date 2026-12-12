@@ -198,7 +198,8 @@ def tifffile_levels(path):
     """Top-level IFD facts from tifffile: [(w, h, bw, bh, planar, compression, offs, cnts, subtype)]"""
     out = []
     with tifffile.TiffFile(path) as tf:
-        info = dict(bo={"<": "little", ">": "big"}[tf.byteorder], big=tf.is_bigtiff)
+        info = dict(bo={"<": "little", ">": "big"}[tf.byteorder], big=tf.is_bigtiff,
+                    keys=tf.geotiff_metadata or {})
         for p in tf.pages:
             tags = p.tags
             subtype = tags["NewSubfileType"].value if "NewSubfileType" in tags else 0
@@ -234,6 +235,12 @@ def expect_from_gdal(path):
     levels, info = tifffile_levels(path)
     e["variant"] = "big" if info["big"] else "classic"
     e["byte_order"] = info["bo"]
+    # Compare raw keys separately from GDAL's inferred EPSG code. A projected
+    # CRS can also carry a geographic base, and absent keys must stay absent.
+    for key in ("GTModelTypeGeoKey", "GTRasterTypeGeoKey",
+                "GeographicTypeGeoKey", "ProjectedCSTypeGeoKey"):
+        value = info["keys"].get(key)
+        e[key] = str(int(value)) if value is not None else "none"
     full = next(l for l in levels if not l["subtype"] & 4)
     # every non-mask top-level page after the full-res one, in file order
     ovs = [l for l in levels if l is not full and not l["subtype"] & 4]
@@ -315,10 +322,12 @@ def gdal_fixture(name, shape, dtype, transform, crs, nodata=None, tags=None,
                 dst.write(data)
             if tags:
                 dst.update_tags(**tags)
-            for i, m in enumerate(bands_meta or [], 1):
-                dst.set_band_description(i, m["description"])
-                dst.scales = [m["scale"]] * count if i == 1 else dst.scales
-                dst.offsets = [m["offset"]] * count if i == 1 else dst.offsets
+            if bands_meta is not None:
+                assert len(bands_meta) == count
+                dst.scales = [m["scale"] for m in bands_meta]
+                dst.offsets = [m["offset"] for m in bands_meta]
+                for i, m in enumerate(bands_meta, 1):
+                    dst.set_band_description(i, m["description"])
             if mask:
                 m = np.full((h, w), 255, dtype="uint8")
                 m[: h // 2, : w // 2] = 0
@@ -452,6 +461,13 @@ def main():
     # --- GDAL-written -------------------------------------------------------------------
     cog_fixture("gdal_cog_deflate_overviews", (3, 200, 150), "uint8", t, utm, 0,
                 blocksize=64, compress="deflate", overview_resampling="nearest")
+    gdal_fixture("gdal_mixed_calibration", (3, 16, 16), "int16", t, utm,
+                 bands_meta=[dict(description="negative", scale=-2.0, offset=8.0),
+                             dict(description="constant", scale=0.0, offset=5.0),
+                             dict(description="fractional", scale=0.01, offset=-500.0)])
+    gdal_fixture("gdal_rotated_point", (1, 16, 16), "uint8",
+                 Affine(0.4, 0.1, 500000.0, 0.2, -0.3, 4500000.0), utm,
+                 tags=dict(AREA_OR_POINT="Point"))
     gdal_fixture("gdal_zero_scale", (1, 16, 16), "uint8", t, utm,
                  bands_meta=[dict(description="constant", scale=0.0, offset=5.0)])
     gdal_fixture("gdal_ordinary_tags", (2, 16, 16), "uint8", t, utm,
