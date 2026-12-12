@@ -1824,8 +1824,8 @@ fn with_rpc_rejects_a_singular_overview_without_partial_update() {
 fn scale_offset_and_band_metadata_come_from_gdal_metadata() {
     let xml = concat!(
         "<GDALMetadata>",
-        "<Item name=\"SCALE\" sample=\"1\">0.5</Item>",
-        "<Item name=\"OFFSET\" sample=\"1\">-3</Item>",
+        "<Item name=\"SCALE\" role=\"scale\" sample=\"1\">0.5</Item>",
+        "<Item name=\"OFFSET\" role=\"offset\" sample=\"1\">-3</Item>",
         "<Item name=\"DESCRIPTION\" sample=\"0\">red</Item>",
         "<Item name=\"UNITS\" sample=\"2\">m</Item>",
         "</GDALMetadata>"
@@ -1877,7 +1877,8 @@ fn duplicate_sub_ifds_tag_is_rejected() {
 
 #[test]
 fn index_finalization_charges_per_band_bytes() {
-    let xml = "<GDALMetadata><Item name=\"SCALE\" sample=\"0\">2</Item></GDALMetadata>";
+    let xml =
+        "<GDALMetadata><Item name=\"SCALE\" role=\"scale\" sample=\"0\">2</Item></GDALMetadata>";
     let buf = crate::fixture::RawTiffBuilder::new(4, 4)
         .bands(3)
         .photometric(2)

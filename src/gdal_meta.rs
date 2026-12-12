@@ -188,31 +188,19 @@ pub(crate) fn parse_gdal_metadata(
 
         let sample_idx = extract_attr(attrs, "sample").and_then(|s| s.parse::<usize>().ok());
 
-        let is_scale = raw_name.eq_ignore_ascii_case("SCALE");
-        let is_offset = raw_name.eq_ignore_ascii_case("OFFSET");
-        if is_scale || is_offset {
-            if let Ok(v) = val_str.parse::<f64>()
+        // GDAL writes calibration as a per-sample role. Ordinary metadata
+        // may use the very same names at either dataset or band scope.
+        let role = extract_attr(attrs, "role").unwrap_or_default();
+        let is_scale = role.eq_ignore_ascii_case("scale");
+        if is_scale || role.eq_ignore_ascii_case("offset") {
+            if let Some(band) = sample_idx.and_then(|i| bands.get_mut(i))
+                && let Ok(v) = val_str.parse::<f64>()
                 && v.is_finite()
-                && (!is_scale || v != 0.0)
             {
-                match sample_idx {
-                    Some(idx) if idx < bands.len() => {
-                        if is_scale {
-                            bands[idx].scale = v;
-                        } else {
-                            bands[idx].offset = v;
-                        }
-                    }
-                    None => {
-                        for b in bands.iter_mut() {
-                            if is_scale {
-                                b.scale = v;
-                            } else {
-                                b.offset = v;
-                            }
-                        }
-                    }
-                    _ => {}
+                if is_scale {
+                    band.scale = v;
+                } else {
+                    band.offset = v;
                 }
             }
             continue;
