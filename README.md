@@ -4,6 +4,11 @@
 
 Dependencies are `pure-proj-core`, `pure-proj-sensor` (requires read access to the private pure-proj repository until published), `thiserror` and `libm` (float math, used only without `std`). `unsafe_code` is forbidden. `no_std + alloc` with the default `std` feature disabled; builds for `wasm32-unknown-unknown`; MSRV 1.88. Not yet published to crates.io.
 
+In 0.2, `cog_header::Affine2D` and `cog_header::GeoKeys` are re-exports
+from `pure-proj-core`. The affine uses the same normalized determinant
+threshold as before. Consumers depending on both packages can now pass
+their shared types directly when using the same revision.
+
 ## Why it exists
 
 `image-rs/tiff` expects `Read + Seek` over a whole file. Opening a remote COG over HTTP/S3 should take one speculative 16–128 KiB Range GET. `HeaderBuffer::parse` returns `Parse::Incomplete(ranges)` (every range knowable from the bytes so far, none of them already resident) instead of doing I/O, so you keep control of the HTTP client, caching, and decoder.
