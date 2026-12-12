@@ -452,6 +452,10 @@ def main():
     # --- GDAL-written -------------------------------------------------------------------
     cog_fixture("gdal_cog_deflate_overviews", (3, 200, 150), "uint8", t, utm, 0,
                 blocksize=64, compress="deflate", overview_resampling="nearest")
+    gdal_fixture("gdal_zero_scale", (1, 16, 16), "uint8", t, utm,
+                 bands_meta=[dict(description="constant", scale=0.0, offset=5.0)])
+    gdal_fixture("gdal_ordinary_tags", (2, 16, 16), "uint8", t, utm,
+                 tags=dict(SCALE="4.5", OFFSET="20"))
     gdal_fixture("gdal_bigtiff_lzw_scaled", (1, 70, 90), "uint16",
                  Affine(0.001, 0, 10.0, 0, -0.001, 20.0), ll, nodata=65535,
                  bands_meta=[dict(description="elevation", scale=0.1, offset=-5.0)],

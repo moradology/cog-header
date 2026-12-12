@@ -13,16 +13,15 @@ fn parse_bands(xml: &str, n_bands: usize) -> Vec<OwnedBand> {
 fn gdal_metadata_handles_self_closing_items_and_non_default_domains() {
     let xml = r#"<GDALMetadata>
             <Item name="DESCRIPTION" sample="0"/>
-            <Item name="SCALE" sample="0">0.0001</Item>
-            <Item name="OFFSET" sample="0">-0.2</Item>
-            <Item name="SCALE" sample="0" domain="xml:ESRI">999.0</Item>
-            <Item name="SCALE" sample="1">0.0</Item>
+            <Item name="SCALE" role="scale" sample="0">0.0001</Item>
+            <Item name="OFFSET" role="offset" sample="0">-0.2</Item>
+            <Item name="SCALE" role="scale" sample="0" domain="xml:ESRI">999.0</Item>
+            <Item name="SCALE" role="scale" sample="1">0.0</Item>
         </GDALMetadata>"#;
     let bands = parse_bands(xml, 2);
     assert!((bands[0].scale - 0.0001).abs() < 1e-7);
     assert!((bands[0].offset + 0.2).abs() < 1e-6);
-    // Zero scale on band 1 must be ignored (keep default 1.0)
-    assert_eq!(bands[1].scale, 1.0);
+    assert_eq!(bands[1].scale, 0.0);
 }
 
 #[test]
@@ -107,4 +106,28 @@ fn gdal_metadata_malformed_entities_pass_through_safely() {
             ("mixed".to_string(), "a & b < c & d &".to_string()),
         ]
     );
+}
+
+#[test]
+fn ordinary_tags_do_not_override_calibration_or_broadcast() {
+    let xml = r#"<GDALMetadata>
+        <Item name="SCALE" sample="0" role="scale">0</Item>
+        <Item name="OFFSET" sample="0" role="offset">5</Item>
+        <Item name="SCALE">4.5</Item>
+        <Item name="OFFSET">20</Item>
+        <Item name="SCALE" sample="0">3</Item>
+        <Item name="OFFSET" sample="0">10</Item>
+        <Item name="SCALE" role="scale" sample="invalid">8</Item>
+        <Item name="OFFSET" role="offset" sample="1">NaN</Item>
+    </GDALMetadata>"#;
+    let bands = parse_bands(xml, 2);
+    assert_eq!((bands[0].scale, bands[0].offset), (0., 5.));
+    assert_eq!(
+        bands[0].metadata,
+        vec![
+            ("SCALE".to_string(), "3".to_string()),
+            ("OFFSET".to_string(), "10".to_string())
+        ]
+    );
+    assert_eq!((bands[1].scale, bands[1].offset), (1., 0.));
 }

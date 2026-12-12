@@ -164,9 +164,11 @@ impl Nodata {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct OwnedBand {
-    /// `SCALE` (default `1.0`): `physical = raw * scale + offset`.
+    /// GDAL band scale (default `1.0`). Zero is valid and yields a constant offset.
+    /// Only the `scale` role sets this value. A plain `SCALE` band tag is metadata.
     pub scale: f64,
-    /// `OFFSET` (default `0.0`).
+    /// GDAL band offset (default `0.0`). The `offset` role sets this value.
+    /// Compute physical samples as `raw * scale + offset`.
     pub offset: f64,
     /// `DESCRIPTION`, empty when absent.
     pub description: String,
@@ -192,13 +194,15 @@ pub struct Band<'a> {
 }
 
 impl<'a> Band<'a> {
-    /// `SCALE` (default `1.0`): `physical = raw * scale + offset`.
+    /// GDAL band scale (default `1.0`). Zero is valid and yields a constant offset.
+    /// Only the `scale` role sets this value. A plain `SCALE` band tag is metadata.
     #[inline]
     pub fn scale(self) -> f64 {
         self.info.scale
     }
 
-    /// `OFFSET` (default `0.0`).
+    /// GDAL band offset (default `0.0`). The `offset` role sets this value.
+    /// Compute physical samples as `raw * scale + offset`.
     #[inline]
     pub fn offset(self) -> f64 {
         self.info.offset
