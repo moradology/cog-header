@@ -8,8 +8,126 @@ use crate::prelude::*;
 
 use crate::error::TiffError;
 
-/// Pixel-to-CRS affine with scale-normalized inversion.
-pub use pure_proj_sensor::normalized::Affine2D;
+use pure_proj_sensor::normalized as geometry;
+
+/// 2D affine transform mapping `(col, row)` -> `(x, y)` in source CRS:
+/// `x = a * col + b * row + c`
+/// `y = d * col + e * row + f`
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Affine2D {
+    /// Column coefficient of `x` (pixel width for north-up grids).
+    pub a: f64,
+    /// Row coefficient of `x` (row rotation).
+    pub b: f64,
+    /// `x` of the top-left pixel corner.
+    pub c: f64,
+    /// Column coefficient of `y` (column rotation).
+    pub d: f64,
+    /// Row coefficient of `y` (negative pixel height for north-up grids).
+    pub e: f64,
+    /// `y` of the top-left pixel corner.
+    pub f: f64,
+}
+
+impl Affine2D {
+    #[inline]
+    fn sensor(&self) -> geometry::Affine2D {
+        geometry::Affine2D::from_gdal(self.to_gdal())
+    }
+
+    #[inline]
+    fn from_sensor(affine: geometry::Affine2D) -> Self {
+        Self::from_gdal(affine.to_gdal())
+    }
+
+    /// Identity affine transform: `(col, row) -> (col, row)`.
+    pub const IDENTITY: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 0.0,
+        e: 1.0,
+        f: 0.0,
+    };
+
+    /// Construct an [`Affine2D`] from a GDAL 6-element geotransform
+    /// `[origin_x, pixel_w, row_rot, origin_y, col_rot, pixel_h]`.
+    ///
+    /// Uses GDAL's pixel-corner convention where `(col, row) = (0.0, 0.0)` is the upper-left
+    /// corner of pixel `(0, 0)` and `(col + 0.5, row + 0.5)` is its center:
+    /// - `x = pixel_w * col + row_rot * row + origin_x`
+    /// - `y = col_rot * col + pixel_h * row + origin_y`
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_gdal(gt: [f64; 6]) -> Self {
+        Self {
+            a: gt[1],
+            b: gt[2],
+            c: gt[0],
+            d: gt[4],
+            e: gt[5],
+            f: gt[3],
+        }
+    }
+
+    /// Convert this [`Affine2D`] to a GDAL 6-element geotransform
+    /// `[origin_x, pixel_w, row_rot, origin_y, col_rot, pixel_h]` (`[c, a, b, f, d, e]`,
+    /// pixel-corner convention).
+    #[inline(always)]
+    #[must_use]
+    pub const fn to_gdal(&self) -> [f64; 6] {
+        [self.c, self.a, self.b, self.f, self.d, self.e]
+    }
+
+    /// Apply the transform to pixel `(col, row)`, returning `(x, y)`.
+    #[inline(always)]
+    #[must_use]
+    pub fn forward(&self, col: f64, row: f64) -> (f64, f64) {
+        self.sensor().forward(col, row)
+    }
+
+    /// Inverse transform, or `None` if any coefficient is non-finite or the matrix is singular.
+    #[inline]
+    #[must_use]
+    pub fn invert(&self) -> Option<Self> {
+        self.sensor().invert().map(Self::from_sensor)
+    }
+
+    /// `true` when there is no rotation or shear (`b == 0 && d == 0`).
+    #[inline(always)]
+    pub fn is_axis_aligned(&self) -> bool {
+        self.sensor().is_axis_aligned()
+    }
+
+    /// Returns `true` when `self` and `other` share the same linear pixel basis `(a, b, d, e)` in
+    /// `self`'s pixel coordinates: `M_self⁻¹ * M_other ≈ I` with every matrix entry within `tol`
+    /// (dimensionless pixels per pixel).
+    ///
+    /// Works identically for north-up, south-up, and rotated/sheared grids and is independent of
+    /// absolute CRS origin coordinates `(c, f)`. Returns `false` if `self` is singular, if `tol`
+    /// is negative or non-finite, or if any basis coefficient is non-finite.
+    pub fn same_basis(&self, other: &Self, tol: f64) -> bool {
+        self.sensor().same_basis(&other.sensor(), tol)
+    }
+
+    /// Express `other`'s upper-left origin `(other.c, other.f)` in `self`'s pixel coordinates
+    /// `(col, row)`.
+    ///
+    /// Subtracts `(other.c - self.c, other.f - self.f)` before applying `self`'s inverse linear
+    /// basis so precision is independent of large CRS origin coordinates (such as UTM eastings or
+    /// Web Mercator metres). Returns `None` if `self` is singular or if the result is non-finite.
+    pub fn pixel_offset_of(&self, other: &Self) -> Option<(f64, f64)> {
+        self.sensor().pixel_offset_of(&other.sensor())
+    }
+
+    /// Returns `true` when `self` and `other` define the same pixel grid in pixel coordinates:
+    /// identical linear pixel basis (`same_basis(other, subpixel_tol)`) and coincident origin
+    /// (`|Δcol| <= subpixel_tol && |Δrow| <= subpixel_tol`), independent of absolute CRS
+    /// coordinates.
+    pub fn matches_grid(&self, other: &Self, subpixel_tol: f64) -> bool {
+        self.sensor().matches_grid(&other.sensor(), subpixel_tol)
+    }
+}
 
 pure_proj_sensor::define_geo_keys!(String);
 
@@ -28,7 +146,7 @@ pub enum PolyOrder {
 /// Monomial basis (up to 10 terms for order 3):
 /// `1, u, v, u^2, u*v, v^2, u^3, u^2*v, u*v^2, v^3`
 #[derive(Debug, Clone, PartialEq)]
-pub struct GcpPoly(pure_proj_sensor::normalized::GcpPoly);
+pub struct GcpPoly(geometry::GcpPoly);
 
 /// Result of [`fit_gcps`].
 #[derive(Debug, Clone, PartialEq)]
@@ -178,9 +296,10 @@ impl GcpPoly {
 /// assert!((x - 15.0).abs() < 1e-9 && (y - 45.0).abs() < 1e-9);
 /// ```
 pub fn fit_gcps(tiepoints: &[f64], pixel_is_point: bool) -> Option<GcpFit> {
-    let fit = pure_proj_sensor::normalized::fit_gcps(tiepoints, pixel_is_point).ok()?;
+    let fit = geometry::fit_gcps(tiepoints, pixel_is_point).ok()?;
     let residual_px = fit.residual_px();
     let (affine, poly) = fit.into_parts();
+    let affine = Affine2D::from_sensor(affine);
     Some(GcpFit {
         transform: PixelTransform {
             affine,
@@ -304,7 +423,67 @@ impl PixelTransform {
 ///
 /// Unless `pixel_is_area` is `true` (GDAL `RPC_PIXEL_IS_AREA=YES`), `(0.0, 0.0)` in RPC image
 /// coordinates is the centre of the top-left pixel `(0, 0)`.
-pub use pure_proj_sensor::normalized::RpcCoeffs;
+#[derive(Debug, Clone, PartialEq)]
+pub struct RpcCoeffs {
+    /// `ERR_BIAS`: RMS bias error in metres (`-1.0` when unknown).
+    pub err_bias: f64,
+    /// `ERR_RAND`: RMS random error in metres (`-1.0` when unknown).
+    pub err_rand: f64,
+    /// `LINE_OFF`: line offset.
+    pub line_off: f64,
+    /// `SAMP_OFF`: sample offset.
+    pub samp_off: f64,
+    /// `LAT_OFF`: latitude offset (degrees).
+    pub lat_off: f64,
+    /// `LONG_OFF`: longitude offset (degrees).
+    pub long_off: f64,
+    /// `HEIGHT_OFF`: height offset (metres).
+    pub height_off: f64,
+    /// `LINE_SCALE`: line scale.
+    pub line_scale: f64,
+    /// `SAMP_SCALE`: sample scale.
+    pub samp_scale: f64,
+    /// `LAT_SCALE`: latitude scale.
+    pub lat_scale: f64,
+    /// `LONG_SCALE`: longitude scale.
+    pub long_scale: f64,
+    /// `HEIGHT_SCALE`: height scale.
+    pub height_scale: f64,
+    /// `LINE_NUM_COEFF_1..20`.
+    pub line_num_coeff: [f64; 20],
+    /// `LINE_DEN_COEFF_1..20`.
+    pub line_den_coeff: [f64; 20],
+    /// `SAMP_NUM_COEFF_1..20`.
+    pub samp_num_coeff: [f64; 20],
+    /// `SAMP_DEN_COEFF_1..20`.
+    pub samp_den_coeff: [f64; 20],
+    /// GDAL `RPC_PIXEL_IS_AREA=YES`: image coordinates refer to pixel corners, not centres.
+    pub pixel_is_area: bool,
+}
+
+impl RpcCoeffs {
+    fn sensor(&self) -> geometry::RpcCoeffs {
+        geometry::RpcCoeffs {
+            err_bias: self.err_bias,
+            err_rand: self.err_rand,
+            line_off: self.line_off,
+            samp_off: self.samp_off,
+            lat_off: self.lat_off,
+            long_off: self.long_off,
+            height_off: self.height_off,
+            line_scale: self.line_scale,
+            samp_scale: self.samp_scale,
+            lat_scale: self.lat_scale,
+            long_scale: self.long_scale,
+            height_scale: self.height_scale,
+            line_num_coeff: self.line_num_coeff,
+            line_den_coeff: self.line_den_coeff,
+            samp_num_coeff: self.samp_num_coeff,
+            samp_den_coeff: self.samp_den_coeff,
+            pixel_is_area: self.pixel_is_area,
+        }
+    }
+}
 
 /// Validated RPC00B camera model: the only form a [`crate::CogIndex`] accepts.
 #[derive(Debug, Clone, PartialEq)]
@@ -321,7 +500,7 @@ impl Rpc {
     /// [`TiffError::InvalidRpc`] when a value is non-finite, a scale is zero, a denominator
     /// polynomial is identically zero, or the tangent affine at the model origin is singular.
     pub fn new(coeffs: RpcCoeffs) -> Result<Self, TiffError> {
-        let tangent = coeffs.validate_and_tangent().map_err(|err| {
+        let tangent = coeffs.sensor().validate_and_tangent().map_err(|err| {
             TiffError::invalid_rpc(match err {
                 pure_proj_sensor::RpcError::NonFiniteParameter => {
                     "non-finite offset, scale, or error value"
@@ -338,7 +517,10 @@ impl Rpc {
                 }
             })
         })?;
-        Ok(Self { coeffs, tangent })
+        Ok(Self {
+            coeffs,
+            tangent: Affine2D::from_sensor(tangent),
+        })
     }
 
     /// Parse and validate a `.RPB` sidecar text file (DigitalGlobe / Maxar / Planet `RPC00B` or
