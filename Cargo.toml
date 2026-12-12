@@ -15,9 +15,10 @@ include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
 default = ["std"]
 ## `std::error::Error` impl for `TiffError` and std float intrinsics. Without it the crate is
 ## `no_std + alloc` and float math falls back to `libm`.
-std = ["thiserror/std"]
+std = ["thiserror/std", "pure-proj-sensor/std"]
 
 [dependencies]
+pure-proj-sensor = { git = "ssh://git@github.com/moradology/pure-proj.git", rev = "220560f2138dfe0300674bd3aa5e82e7907e1d5e", version = "0.1", default-features = false }
 thiserror = { version = "2", default-features = false }
 libm = "0.2"
 

@@ -17,6 +17,9 @@ jobs:
     runs-on: thales
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/sensor
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
@@ -36,6 +39,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/sensor
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Verify the registry package without publishing
         run: cargo publish --dry-run
