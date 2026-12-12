@@ -9,7 +9,7 @@ use crate::prelude::*;
 use crate::error::TiffError;
 
 /// Pixel-to-CRS affine with scale-normalized inversion.
-pub type Affine2D = pure_proj_sensor::Affine2D<true>;
+pub use pure_proj_sensor::normalized::Affine2D;
 
 pure_proj_sensor::define_geo_keys!(String);
 
@@ -28,7 +28,7 @@ pub enum PolyOrder {
 /// Monomial basis (up to 10 terms for order 3):
 /// `1, u, v, u^2, u*v, v^2, u^3, u^2*v, u*v^2, v^3`
 #[derive(Debug, Clone, PartialEq)]
-pub struct GcpPoly(pure_proj_sensor::GcpPoly);
+pub struct GcpPoly(pure_proj_sensor::normalized::GcpPoly);
 
 /// Result of [`fit_gcps`].
 #[derive(Debug, Clone, PartialEq)]
@@ -178,7 +178,7 @@ impl GcpPoly {
 /// assert!((x - 15.0).abs() < 1e-9 && (y - 45.0).abs() < 1e-9);
 /// ```
 pub fn fit_gcps(tiepoints: &[f64], pixel_is_point: bool) -> Option<GcpFit> {
-    let fit = pure_proj_sensor::fit_gcps::<true>(tiepoints, pixel_is_point).ok()?;
+    let fit = pure_proj_sensor::normalized::fit_gcps(tiepoints, pixel_is_point).ok()?;
     let residual_px = fit.residual_px();
     let (affine, poly) = fit.into_parts();
     Some(GcpFit {
@@ -304,7 +304,7 @@ impl PixelTransform {
 ///
 /// Unless `pixel_is_area` is `true` (GDAL `RPC_PIXEL_IS_AREA=YES`), `(0.0, 0.0)` in RPC image
 /// coordinates is the centre of the top-left pixel `(0, 0)`.
-pub type RpcCoeffs = pure_proj_sensor::RpcCoeffs<true>;
+pub use pure_proj_sensor::normalized::RpcCoeffs;
 
 /// Validated RPC00B camera model: the only form a [`crate::CogIndex`] accepts.
 #[derive(Debug, Clone, PartialEq)]
