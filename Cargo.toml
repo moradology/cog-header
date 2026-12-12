@@ -18,7 +18,7 @@ default = ["std"]
 std = ["thiserror/std", "pure-proj-sensor/std"]
 
 [dependencies]
-pure-proj-sensor = { git = "ssh://git@github.com/moradology/pure-proj.git", rev = "bbd663b94157729de7fa6ea37d0133cd3845de79", version = "0.1", default-features = false }
+pure-proj-sensor = { git = "ssh://git@github.com/moradology/pure-proj.git", rev = "220560f2138dfe0300674bd3aa5e82e7907e1d5e", version = "0.1", default-features = false }
 thiserror = { version = "2", default-features = false }
 libm = "0.2"
 
