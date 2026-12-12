@@ -77,7 +77,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo package --list
       # Only the pre-release tarball check needs the unpublished dependency.
-      - run: cargo package --config 'patch.crates-io.pure-proj-sensor.path=".ci-deps/pure-proj/sensor"'
+      - run: cargo package --config 'patch.crates-io.pure-proj-core.path=".ci-deps/pure-proj/core"' --config 'patch.crates-io.pure-proj-sensor.path=".ci-deps/pure-proj/sensor"'
 
   fuzz-smoke:
     runs-on: thales

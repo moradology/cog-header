@@ -1,7 +1,7 @@
 //! Geospatial leaf types: [`Affine2D`], [`PixelTransform`], GeoTIFF [`GeoKeys`], GCP polynomial
 //! fits ([`GcpPoly`], [`GcpFit`], [`fit_gcps`]), and RPC00B ([`RpcCoeffs`], [`Rpc`]).
 //!
-//! Shared geometry comes from pure-proj-sensor. TIFF parsing and error mapping stay here.
+//! Geometry and metadata come from pure-proj-core and pure-proj-sensor. TIFF parsing and error mapping stay here.
 
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -10,126 +10,7 @@ use crate::error::TiffError;
 
 use pure_proj_sensor::normalized as geometry;
 
-/// 2D affine transform mapping `(col, row)` -> `(x, y)` in source CRS:
-/// `x = a * col + b * row + c`
-/// `y = d * col + e * row + f`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Affine2D {
-    /// Column coefficient of `x` (pixel width for north-up grids).
-    pub a: f64,
-    /// Row coefficient of `x` (row rotation).
-    pub b: f64,
-    /// `x` of the top-left pixel corner.
-    pub c: f64,
-    /// Column coefficient of `y` (column rotation).
-    pub d: f64,
-    /// Row coefficient of `y` (negative pixel height for north-up grids).
-    pub e: f64,
-    /// `y` of the top-left pixel corner.
-    pub f: f64,
-}
-
-impl Affine2D {
-    #[inline]
-    fn sensor(&self) -> geometry::Affine2D {
-        geometry::Affine2D::from_gdal(self.to_gdal())
-    }
-
-    #[inline]
-    fn from_sensor(affine: geometry::Affine2D) -> Self {
-        Self::from_gdal(affine.to_gdal())
-    }
-
-    /// Identity affine transform: `(col, row) -> (col, row)`.
-    pub const IDENTITY: Self = Self {
-        a: 1.0,
-        b: 0.0,
-        c: 0.0,
-        d: 0.0,
-        e: 1.0,
-        f: 0.0,
-    };
-
-    /// Construct an [`Affine2D`] from a GDAL 6-element geotransform
-    /// `[origin_x, pixel_w, row_rot, origin_y, col_rot, pixel_h]`.
-    ///
-    /// Uses GDAL's pixel-corner convention where `(col, row) = (0.0, 0.0)` is the upper-left
-    /// corner of pixel `(0, 0)` and `(col + 0.5, row + 0.5)` is its center:
-    /// - `x = pixel_w * col + row_rot * row + origin_x`
-    /// - `y = col_rot * col + pixel_h * row + origin_y`
-    #[inline(always)]
-    #[must_use]
-    pub const fn from_gdal(gt: [f64; 6]) -> Self {
-        Self {
-            a: gt[1],
-            b: gt[2],
-            c: gt[0],
-            d: gt[4],
-            e: gt[5],
-            f: gt[3],
-        }
-    }
-
-    /// Convert this [`Affine2D`] to a GDAL 6-element geotransform
-    /// `[origin_x, pixel_w, row_rot, origin_y, col_rot, pixel_h]` (`[c, a, b, f, d, e]`,
-    /// pixel-corner convention).
-    #[inline(always)]
-    #[must_use]
-    pub const fn to_gdal(&self) -> [f64; 6] {
-        [self.c, self.a, self.b, self.f, self.d, self.e]
-    }
-
-    /// Apply the transform to pixel `(col, row)`, returning `(x, y)`.
-    #[inline(always)]
-    #[must_use]
-    pub fn forward(&self, col: f64, row: f64) -> (f64, f64) {
-        self.sensor().forward(col, row)
-    }
-
-    /// Inverse transform, or `None` if any coefficient is non-finite or the matrix is singular.
-    #[inline]
-    #[must_use]
-    pub fn invert(&self) -> Option<Self> {
-        self.sensor().invert().map(Self::from_sensor)
-    }
-
-    /// `true` when there is no rotation or shear (`b == 0 && d == 0`).
-    #[inline(always)]
-    pub fn is_axis_aligned(&self) -> bool {
-        self.sensor().is_axis_aligned()
-    }
-
-    /// Returns `true` when `self` and `other` share the same linear pixel basis `(a, b, d, e)` in
-    /// `self`'s pixel coordinates: `M_self⁻¹ * M_other ≈ I` with every matrix entry within `tol`
-    /// (dimensionless pixels per pixel).
-    ///
-    /// Works identically for north-up, south-up, and rotated/sheared grids and is independent of
-    /// absolute CRS origin coordinates `(c, f)`. Returns `false` if `self` is singular, if `tol`
-    /// is negative or non-finite, or if any basis coefficient is non-finite.
-    pub fn same_basis(&self, other: &Self, tol: f64) -> bool {
-        self.sensor().same_basis(&other.sensor(), tol)
-    }
-
-    /// Express `other`'s upper-left origin `(other.c, other.f)` in `self`'s pixel coordinates
-    /// `(col, row)`.
-    ///
-    /// Subtracts `(other.c - self.c, other.f - self.f)` before applying `self`'s inverse linear
-    /// basis so precision is independent of large CRS origin coordinates (such as UTM eastings or
-    /// Web Mercator metres). Returns `None` if `self` is singular or if the result is non-finite.
-    pub fn pixel_offset_of(&self, other: &Self) -> Option<(f64, f64)> {
-        self.sensor().pixel_offset_of(&other.sensor())
-    }
-
-    /// Returns `true` when `self` and `other` define the same pixel grid in pixel coordinates:
-    /// identical linear pixel basis (`same_basis(other, subpixel_tol)`) and coincident origin
-    /// (`|Δcol| <= subpixel_tol && |Δrow| <= subpixel_tol`), independent of absolute CRS
-    /// coordinates.
-    pub fn matches_grid(&self, other: &Self, subpixel_tol: f64) -> bool {
-        self.sensor().matches_grid(&other.sensor(), subpixel_tol)
-    }
-}
-
-pure_proj_sensor::define_geo_keys!(String);
+pub use pure_proj_core::{GeoKeys, normalized::Affine2D};
 
 /// Order of a nonlinear [`GcpPoly`] warp (order-1 fits are represented as exact affines).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -299,7 +180,6 @@ pub fn fit_gcps(tiepoints: &[f64], pixel_is_point: bool) -> Option<GcpFit> {
     let fit = geometry::fit_gcps(tiepoints, pixel_is_point).ok()?;
     let residual_px = fit.residual_px();
     let (affine, poly) = fit.into_parts();
-    let affine = Affine2D::from_sensor(affine);
     Some(GcpFit {
         transform: PixelTransform {
             affine,
@@ -517,10 +397,7 @@ impl Rpc {
                 }
             })
         })?;
-        Ok(Self {
-            coeffs,
-            tangent: Affine2D::from_sensor(tangent),
-        })
+        Ok(Self { coeffs, tangent })
     }
 
     /// Parse and validate a `.RPB` sidecar text file (DigitalGlobe / Maxar / Planet `RPC00B` or
