@@ -2469,3 +2469,133 @@ fn geo_key_short_accepts_spec_legal_geokeydirectory_location() {
     let oob_keys: [u16; 8] = [1, 1, 0, 1, 3072, TAG_GEO_KEY_DIRECTORY, 1, 8];
     assert!(parse_geo_keys(&oob_keys, &[], None).is_err());
 }
+
+#[test]
+fn retained_gdal_nodata_counts_against_metadata_budget() {
+    let build = |nodata: Option<&str>| {
+        let mut b = crate::fixture::RawTiffBuilder::new(4, 4)
+            .bands(4)
+            .bps(8)
+            .pixels_bytes(vec![0u8; 64]);
+        if let Some(nd) = nodata {
+            b = b.nodata(nd);
+        }
+        b.build()
+    };
+    let base = min_budget(&build(None));
+    let long_nodata = format!("-9999.{}", "0".repeat(94));
+    assert_eq!(long_nodata.len(), 100);
+    let with_nd = min_budget(&build(Some(&long_nodata)));
+    assert_eq!(
+        with_nd - base,
+        long_nodata.len(),
+        "retained GDAL_NODATA string length must be charged to max_metadata_bytes"
+    );
+    let err = parse_with_budget(&build(Some(&long_nodata)), with_nd - 1).unwrap_err();
+    assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
+}
+
+#[test]
+fn mask_ifd_lerc_refinement_and_validation() {
+    use crate::fixture::RawTiffBuilder;
+
+    let main = || {
+        RawTiffBuilder::new(4, 4)
+            .tiled(4, 4)
+            .pixels_bytes(vec![0u8; 16])
+    };
+
+    // LERC + Deflate on an internal mask IFD.
+    let mut lerc_deflate_bytes = Vec::with_capacity(8);
+    lerc_deflate_bytes.extend_from_slice(&4u32.to_le_bytes());
+    lerc_deflate_bytes.extend_from_slice(&1u32.to_le_bytes());
+    let mask_deflate = RawTiffBuilder::new(4, 4)
+        .new_subfile_type(4)
+        .tiled(4, 4)
+        .compression(34887)
+        .extra_tag(TAG_LERC_PARAMETERS, TYPE_LONG, 2, lerc_deflate_bytes)
+        .pixels_bytes(vec![0u8; 16]);
+    let idx = parse_cog(&main().page(mask_deflate).build()).unwrap();
+    assert_eq!(
+        idx.full_res().mask().unwrap().layout().compression(),
+        Compression::LercDeflate
+    );
+
+    // Mask IFD with width == 0 must be rejected as corrupt.
+    let zero_mask = RawTiffBuilder::new(0, 4)
+        .new_subfile_type(4)
+        .tiled(4, 4)
+        .pixels_bytes(vec![0u8; 16]);
+    let err = parse_cog(&main().page(zero_mask).build()).unwrap_err();
+    assert!(
+        matches!(err, TiffError::Corrupt { .. }),
+        "expected Corrupt for 0-width mask IFD, got {err:?}"
+    );
+
+    // Mask IFD with signed SampleFormat = 2 (Int8) is ignored rather than accepted as Uint8.
+    let signed_mask = RawTiffBuilder::new(4, 4)
+        .new_subfile_type(4)
+        .tiled(4, 4)
+        .sample_format(2)
+        .pixels_bytes(vec![0u8; 16]);
+    let idx = parse_cog(&main().page(signed_mask).build()).unwrap();
+    assert!(
+        idx.full_res().mask().is_none(),
+        "signed Int8 mask IFD must not be accepted as Uint8 mask"
+    );
+
+    // Mask IFD with heterogeneous BitsPerSample is rejected.
+    let hetero_raw = RawIfdTags {
+        width: 4,
+        height: 4,
+        samples_per_pixel: 1,
+        bits_per_sample: Some(vec![1, 8]),
+        ..RawIfdTags::default()
+    };
+    let err = validate_common_ifd(&hetero_raw, IfdPurpose::Mask)
+        .err()
+        .expect("heterogeneous BitsPerSample mask must be rejected");
+    assert!(
+        matches!(err, TiffError::Unsupported(Unsupported::HeterogeneousBands)),
+        "expected HeterogeneousBands for mask IFD, got {err:?}"
+    );
+}
+
+#[test]
+fn ycbcr_subsampling_non_short_gated_on_non_jpeg_ycbcr() {
+    use crate::fixture::RawTiffBuilder;
+
+    let mut sub_2_2 = Vec::with_capacity(8);
+    sub_2_2.extend_from_slice(&2u32.to_le_bytes());
+    sub_2_2.extend_from_slice(&2u32.to_le_bytes());
+    // JPEG-compressed YCbCr IFD carrying non-SHORT YCbCrSubSampling (LONG[2]) must succeed.
+    let jpeg_ycbcr = RawTiffBuilder::new(4, 4)
+        .bands(3)
+        .bps(8)
+        .photometric(6)
+        .compression(7) // JPEG
+        .tiled(4, 4)
+        .extra_tag(TAG_YCBCR_SUBSAMPLING, TYPE_LONG, 2, sub_2_2)
+        .pixels_bytes(vec![0u8; 48])
+        .build();
+    parse_cog(&jpeg_ycbcr).expect("JPEG YCbCr IFD must ignore non-SHORT YCbCrSubSampling");
+
+    let mut sub_1_1 = Vec::with_capacity(8);
+    sub_1_1.extend_from_slice(&1u32.to_le_bytes());
+    sub_1_1.extend_from_slice(&1u32.to_le_bytes());
+    // Non-JPEG YCbCr IFD carrying non-SHORT YCbCrSubSampling (LONG[2]) must be rejected as Unsupported::YCbCr.
+    let raw_ycbcr = RawTiffBuilder::new(4, 4)
+        .bands(3)
+        .bps(8)
+        .photometric(6)
+        .compression(1) // None
+        .tiled(4, 4)
+        .extra_tag(TAG_YCBCR_SUBSAMPLING, TYPE_LONG, 2, sub_1_1)
+        .pixels_bytes(vec![0u8; 48])
+        .build();
+    let err = parse_cog(&raw_ycbcr).unwrap_err();
+    assert!(
+        matches!(err, TiffError::Unsupported(Unsupported::YCbCr { .. })),
+        "expected Unsupported::YCbCr for non-JPEG YCbCr with non-SHORT YCbCrSubSampling, got {err:?}"
+    );
+}

@@ -1164,10 +1164,12 @@ fn decode_tag<'a>(
                 raw.ycbcr_tags_invalid = true;
             }
         }
-        TAG_YCBCR_SUBSAMPLING if entry.count == 2 => {
-            let vals = entry.read_typed_vec::<u16>(r, max_tag_bytes)?;
-            if vals.len() == 2 {
+        TAG_YCBCR_SUBSAMPLING => {
+            if entry.ty == TYPE_SHORT && entry.count == 2 {
+                let vals = entry.read_typed_vec::<u16>(r, max_tag_bytes)?;
                 raw.ycbcr_subsampling = Some([vals[0], vals[1]]);
+            } else {
+                raw.ycbcr_tags_invalid = true;
             }
         }
         TAG_REFERENCE_BLACK_WHITE => {
@@ -1271,7 +1273,12 @@ fn decode_tag<'a>(
                         raw.lerc_additional = vals[1];
                     }
                 }
-                Err(f @ (Fault::Missing(_) | Fault::Error(TiffError::Truncated { .. }))) => {
+                Err(
+                    f @ (Fault::Missing(_)
+                    | Fault::Error(
+                        TiffError::Truncated { .. } | TiffError::LimitExceeded { .. },
+                    )),
+                ) => {
                     return Err(f);
                 }
                 // A malformed LercParameters tag leaves plain LERC.
@@ -1431,34 +1438,95 @@ impl<'a> RawIfdTags<'a> {
     }
 }
 
+/// Role of a TIFF IFD within a COG / GTG file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IfdPurpose {
+    /// Primary full-resolution image IFD.
+    Main,
+    /// Reduced-resolution overview image IFD (`NewSubfileType & 1 != 0`).
+    Overview,
+    /// Internal transparency mask IFD (`NewSubfileType & 4 != 0`).
+    Mask,
+}
+
+#[inline]
+fn resolve_compression(compression: Compression, lerc_additional: u64) -> Compression {
+    match (compression, lerc_additional) {
+        (Compression::Lerc, 1) => Compression::LercDeflate,
+        (Compression::Lerc, 2) => Compression::LercZstd,
+        (c, _) => c,
+    }
+}
+
+/// Common validated properties shared by main, overview, and mask IFDs.
+struct CommonIfdLayout {
+    sample_type: SampleType,
+    compression: Compression,
+}
+
+/// Validate dimensions, sample count, sample type, predictor compatibility, and LERC
+/// compression refinement for any IFD, parameterized by [`IfdPurpose`].
+///
+/// Returns `Ok(None)` when a non-fatal purpose filter skips the IFD (e.g. a mask IFD with
+/// `SamplesPerPixel != 1` or unsupported mask bit-depth/sample-format).
+fn validate_common_ifd(
+    raw: &RawIfdTags<'_>,
+    purpose: IfdPurpose,
+) -> Result<Option<CommonIfdLayout>, TiffError> {
+    if raw.width == 0
+        || raw.height == 0
+        || raw.samples_per_pixel == 0
+        || raw.samples_per_pixel > MAX_SAMPLES_PER_PIXEL
+        || raw.width > i32::MAX as u32
+        || raw.height > i32::MAX as u32
+    {
+        return Err(TiffError::corrupt(
+            "IFD has invalid width, height, or samples_per_pixel",
+        ));
+    }
+
+    if purpose == IfdPurpose::Mask && raw.samples_per_pixel != 1 {
+        return Ok(None);
+    }
+
+    let sample_type =
+        resolve_sample_type(raw.bits_per_sample.as_deref(), raw.sample_format.as_deref())?;
+
+    if purpose == IfdPurpose::Mask && !matches!(sample_type, SampleType::Uint1 | SampleType::Uint8)
+    {
+        return Ok(None);
+    }
+
+    if !raw.predictor.is_supported_for(sample_type) {
+        return Err(Unsupported::PredictorForSampleType {
+            predictor: raw.predictor,
+            sample_type,
+        }
+        .into());
+    }
+
+    let compression = resolve_compression(raw.compression, raw.lerc_additional);
+
+    Ok(Some(CommonIfdLayout {
+        sample_type,
+        compression,
+    }))
+}
+
 /// Capture internal transparency mask IFDs (bit 2 of `NewSubfileType == 4`),
 /// supporting both tiled and stripped mask IFDs.
 fn try_build_mask_ifd(
     mut raw: RawIfdTags<'_>,
+    common: CommonIfdLayout,
     byte_order: ByteOrder,
     ifd_offset: u64,
     state: &mut CogParseState,
 ) -> Result<Option<MaskIfd>, TiffError> {
-    let mask_bps = raw
-        .bits_per_sample
-        .as_deref()
-        .and_then(|v| v.first().copied())
-        .unwrap_or(1);
-    if mask_bps != 1 && mask_bps != 8 {
-        return Ok(None);
-    }
-    let mask_sample_type = if mask_bps == 1 {
-        SampleType::Uint1
-    } else {
-        SampleType::Uint8
+    let mask_bps = match common.sample_type {
+        SampleType::Uint1 => 1,
+        SampleType::Uint8 => 8,
+        _ => return Ok(None),
     };
-    if !raw.predictor.is_supported_for(mask_sample_type) {
-        return Err(Unsupported::PredictorForSampleType {
-            predictor: raw.predictor,
-            sample_type: mask_sample_type,
-        }
-        .into());
-    }
 
     let Some(table) = resolve_ifd_block_table(
         raw.take_block_tables(),
@@ -1486,7 +1554,7 @@ fn try_build_mask_ifd(
             block_height: table.block_height,
             chunking: table.chunking,
             bits_per_sample: mask_bps,
-            compression: raw.compression,
+            compression: common.compression,
             predictor: raw.predictor,
         },
         tiles: table.tiles,
@@ -1666,21 +1734,33 @@ fn finalize_single_ifd(
     mut raw: RawIfdTags<'_>,
     state: &mut CogParseState,
 ) -> Result<(), TiffError> {
-    // Capture internal transparency mask IFDs (bit 2 of NewSubfileType == 4).
-    if (raw.subfile_type & 4) != 0 {
-        if let Some(mask) = try_build_mask_ifd(raw, byte_order, ifd_offset, state)? {
+    let purpose = if (raw.subfile_type & 4) != 0 {
+        IfdPurpose::Mask
+    } else if state.ifds.is_empty() {
+        IfdPurpose::Main
+    } else if (raw.subfile_type & 1) != 0 {
+        IfdPurpose::Overview
+    } else {
+        // After the primary full-resolution image, only IFDs with the reduced-resolution bit set
+        // (`NewSubfileType & 1 != 0`, GDAL's rule) are overviews. Further full-resolution pages
+        // (multi-page TIFFs, `APPEND_SUBDATASET=YES` GeoTIFFs) are separate images and ignored.
+        return Ok(());
+    };
+
+    let Some(common) = validate_common_ifd(&raw, purpose)? else {
+        return Ok(());
+    };
+
+    if purpose == IfdPurpose::Mask {
+        if let Some(mask) = try_build_mask_ifd(raw, common, byte_order, ifd_offset, state)? {
             state.mask_ifds.push(mask);
         }
         return Ok(());
     }
 
-    // After the primary full-resolution image, only IFDs with the reduced-resolution bit set
-    // (`NewSubfileType & 1 != 0`, GDAL's rule) are overviews. Further full-resolution pages
-    // (multi-page TIFFs, `APPEND_SUBDATASET=YES` GeoTIFFs) are separate images and ignored.
-    let is_full_res = state.ifds.is_empty();
-    if !is_full_res && (raw.subfile_type & 1) == 0 {
-        return Ok(());
-    }
+    let is_full_res = purpose == IfdPurpose::Main;
+    let sample_type = common.sample_type;
+    let compression = common.compression;
 
     // Only commit first-image-IFD metadata after mask IFDs have been skipped.
     if is_full_res {
@@ -1693,31 +1773,11 @@ fn finalize_single_ifd(
         if state.gdal_metadata_xml.is_none() {
             state.gdal_metadata_xml = raw.gdal_metadata_xml.take();
         }
-        state.nodata = raw.nodata.take();
-        state.rpc = resolve_rpc(&raw, state.gdal_metadata_xml.as_deref());
-    }
-
-    let sample_type =
-        resolve_sample_type(raw.bits_per_sample.as_deref(), raw.sample_format.as_deref())?;
-
-    if !raw.predictor.is_supported_for(sample_type) {
-        return Err(Unsupported::PredictorForSampleType {
-            predictor: raw.predictor,
-            sample_type,
+        if let Some(nodata) = raw.nodata.take() {
+            state.charge_meta_bytes(nodata.raw().len())?;
+            state.nodata = Some(nodata);
         }
-        .into());
-    }
-
-    if raw.width == 0
-        || raw.height == 0
-        || raw.samples_per_pixel == 0
-        || raw.samples_per_pixel > MAX_SAMPLES_PER_PIXEL
-        || raw.width > i32::MAX as u32
-        || raw.height > i32::MAX as u32
-    {
-        return Err(TiffError::corrupt(
-            "IFD has invalid width, height, or samples_per_pixel",
-        ));
+        state.rpc = resolve_rpc(&raw, state.gdal_metadata_xml.as_deref());
     }
 
     // GDAL exposes <=8-bit unsigned integer TIFFs with Photometric=MinIsWhite and no
@@ -1770,11 +1830,6 @@ fn finalize_single_ifd(
     if raw.extra_samples.len() > raw.samples_per_pixel as usize {
         return Err(TiffError::corrupt("ExtraSamples exceeds SamplesPerPixel"));
     }
-    let compression = match (raw.compression, raw.lerc_additional) {
-        (Compression::Lerc, 1) => Compression::LercDeflate,
-        (Compression::Lerc, 2) => Compression::LercZstd,
-        (c, _) => c,
-    };
     let ycbcr = if raw.photometric == 6 && compression != Compression::Jpeg {
         resolve_ycbcr(&raw, compression, sample_type)?
     } else {
