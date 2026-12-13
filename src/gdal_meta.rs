@@ -1,7 +1,11 @@
-//! Zero-dependency extractors for TIFF tag 42112 (`GDAL_METADATA`) XML payloads.
+//! Zero-dependency, bounded XML 1.0 parser and typed dispatcher for TIFF tag 42112
+//! (`GDAL_METADATA`) payloads.
 //!
-//! Handles band scale/offset/description/metadata items in the default domain as well as
-//! `domain="RPC"` rational polynomial coefficient items and `RPC_PIXEL_IS_AREA`.
+//! Parses `<Item>` elements via a bounded XML 1.0 event tokenizer (handling comments, CDATA
+//! sections, processing instructions, quoted attribute values, and XML entities in both
+//! attributes and text) into a typed intermediate representation (`GdalMetadataItem`) before
+//! dispatching band roles (`scale`, `offset`, `description`), ordinary default-domain band
+//! metadata, and dataset-scoped `domain="RPC"` / `RPC_PIXEL_IS_AREA` items.
 
 use crate::error::TiffError;
 use crate::index::OwnedBand;
@@ -9,6 +13,9 @@ use crate::index::OwnedBand;
 use crate::prelude::*;
 
 use alloc::borrow::Cow;
+
+/// Maximum byte length of a single `<Item>` name or text body retained by the parser.
+const MAX_ITEM_BYTES: usize = 4096;
 
 /// Decode a single XML entity reference (the substring between `&` and `;`).
 fn decode_xml_entity(entity: &str) -> Option<char> {
@@ -73,26 +80,162 @@ fn unescape_xml_once(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Unescape a `GDAL_METADATA` `<Item>` element value the way GDAL reads it.
-///
-/// GDAL's GeoTIFF writer escapes item text with `CPLEscapeString(..., CPLES_XML)` before
-/// `CPLSerializeXMLTree` serializes the XML document, producing double-escaped entities
-/// (e.g. `&` -> `&amp;amp;`, `<` -> `&amp;lt;`). On read, `CPLParseXMLString` unescapes
-/// once and `GTiffDataset::ReadMetadata` calls `CPLUnescapeString` a second time.
-/// Applying `unescape_xml_once` twice matches GDAL's exact behavior for both GDAL-written
-/// double-escaped values and single-escaped values while passing malformed `&` through safely.
-fn unescape_gdal_item_value(input: &str) -> Cow<'_, str> {
-    let first = unescape_xml_once(input);
-    if !first.contains('&') {
-        return first;
+/// Find the byte index of the closing `>` of an XML start tag or declaration, ignoring `>`
+/// inside single- or double-quoted attribute values.
+fn find_tag_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
     }
-    Cow::Owned(unescape_xml_once(&first).into_owned())
+    None
 }
 
-/// Extract a quoted XML 1.0 attribute value (`key = "..."` or `key = '...'`) from raw tag
-/// attributes, skipping over quoted values of preceding attributes so substrings inside values
-/// are never mistaken for attribute names.
-fn extract_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+/// Bounded pull-based XML 1.0 event emitted by [`XmlTokenizer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XmlEvent<'a> {
+    /// `<Name raw_attrs>` (with `empty == true` for `<Name raw_attrs/>`).
+    StartTag {
+        name: &'a str,
+        raw_attrs: &'a str,
+        empty: bool,
+    },
+    /// `</Name>` (trailing ASCII whitespace trimmed from `name`).
+    EndTag { name: &'a str },
+    /// Character data outside CDATA (subject to XML 1.0 entity unescaping).
+    Text(&'a str),
+    /// `<![CDATA[...]]>` (literal character data, not unescaped by XML 1.0).
+    CData(&'a str),
+}
+
+/// Zero-allocation XML 1.0 event tokenizer that skips comments (`<!-- ... -->`),
+/// processing instructions (`<? ... ?>`), and declarations (`<!...>`).
+struct XmlTokenizer<'a> {
+    rest: &'a str,
+}
+
+impl<'a> XmlTokenizer<'a> {
+    fn new(xml: &'a str) -> Self {
+        Self { rest: xml }
+    }
+}
+
+impl<'a> Iterator for XmlTokenizer<'a> {
+    type Item = XmlEvent<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.rest.is_empty() {
+            if !self.rest.starts_with('<') {
+                let end = self.rest.find('<').unwrap_or(self.rest.len());
+                let text = &self.rest[..end];
+                self.rest = &self.rest[end..];
+                return Some(XmlEvent::Text(text));
+            }
+
+            // `self.rest` starts with `<`.
+            if let Some(comment) = self.rest.strip_prefix("<!--") {
+                let Some(end) = comment.find("-->") else {
+                    self.rest = "";
+                    return None;
+                };
+                self.rest = &comment[end + 3..];
+                continue;
+            }
+
+            if let Some(cdata) = self.rest.strip_prefix("<![CDATA[") {
+                let Some(end) = cdata.find("]]>") else {
+                    self.rest = "";
+                    return None;
+                };
+                let content = &cdata[..end];
+                self.rest = &cdata[end + 3..];
+                return Some(XmlEvent::CData(content));
+            }
+
+            if let Some(pi) = self.rest.strip_prefix("<?") {
+                let Some(end) = pi.find("?>") else {
+                    self.rest = "";
+                    return None;
+                };
+                self.rest = &pi[end + 2..];
+                continue;
+            }
+
+            if let Some(decl) = self.rest.strip_prefix("<!") {
+                let Some(end) = find_tag_end(decl) else {
+                    self.rest = "";
+                    return None;
+                };
+                self.rest = &decl[end + 1..];
+                continue;
+            }
+
+            if let Some(after_end) = self.rest.strip_prefix("</") {
+                let Some(gt) = after_end.find('>') else {
+                    self.rest = "";
+                    return None;
+                };
+                let name = after_end[..gt].trim();
+                self.rest = &after_end[gt + 1..];
+                return Some(XmlEvent::EndTag { name });
+            }
+
+            let after_lt = &self.rest[1..];
+            let first = after_lt.as_bytes().first().copied();
+            if first.is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/' | b'<')) {
+                // Malformed stray `<`; emit as literal text and advance by one byte.
+                self.rest = after_lt;
+                return Some(XmlEvent::Text("<"));
+            }
+
+            let Some(tag_end) = find_tag_end(after_lt) else {
+                self.rest = "";
+                return None;
+            };
+            let inside = &after_lt[..tag_end];
+            self.rest = &after_lt[tag_end + 1..];
+
+            let name_end = inside
+                .as_bytes()
+                .iter()
+                .position(|&b| b.is_ascii_whitespace() || b == b'/')
+                .unwrap_or(inside.len());
+            let name = &inside[..name_end];
+            let raw_attrs = &inside[name_end..];
+            let empty = raw_attrs.trim_end().ends_with('/');
+            return Some(XmlEvent::StartTag {
+                name,
+                raw_attrs,
+                empty,
+            });
+        }
+        None
+    }
+}
+
+/// Raw (un-decoded) attributes extracted from an `<Item ...>` start tag.
+#[derive(Default)]
+struct RawItemAttrs<'a> {
+    name: Option<&'a str>,
+    domain: Option<&'a str>,
+    role: Option<&'a str>,
+    sample: Option<&'a str>,
+}
+
+/// Single-pass XML 1.0 attribute parser for `<Item>` start tags.
+///
+/// Skips over single- and double-quoted attribute values so substrings like `role="scale"` or
+/// `domain="xml:ESRI"` inside another attribute's value are never mistaken for attributes.
+fn parse_item_attrs<'a>(attrs: &'a str) -> RawItemAttrs<'a> {
+    let mut out = RawItemAttrs::default();
     let bytes = attrs.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -109,8 +252,8 @@ fn extract_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
         {
             i += 1;
         }
-        let name = &attrs[name_start..i];
-        if name.is_empty() {
+        let key = &attrs[name_start..i];
+        if key.is_empty() {
             i += 1;
             continue;
         }
@@ -141,128 +284,256 @@ fn extract_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
         }
         let val = &attrs[val_start..i];
         i += 1;
-        if name == key {
-            return Some(val);
+        match key {
+            "name" if out.name.is_none() => out.name = Some(val),
+            "domain" if out.domain.is_none() => out.domain = Some(val),
+            "role" if out.role.is_none() => out.role = Some(val),
+            "sample" if out.sample.is_none() => out.sample = Some(val),
+            _ => {}
         }
     }
-    None
+    out
 }
 
-/// Find the byte index of the closing `>` of an XML start tag, ignoring `>` inside quoted
-/// attribute values.
-fn find_tag_end(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut quote: Option<u8> = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
+/// Scope derived from an `<Item>` element's `sample` attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SampleScope {
+    /// No `sample` attribute present (dataset-scoped).
+    Dataset,
+    /// `sample` attribute decoded to a valid 0-based band index.
+    Band(usize),
+    /// `sample` attribute present, but invalid (must neither match a band nor act as dataset-scoped).
+    Invalid,
+}
+
+/// Typed intermediate representation of a single `<Item ...>...</Item>` element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GdalMetadataItem<'a> {
+    name: Cow<'a, str>,
+    domain: Cow<'a, str>,
+    role: Cow<'a, str>,
+    sample: SampleScope,
+    /// Decoded text with leading ASCII whitespace stripped and trailing whitespace preserved,
+    /// matching GDAL 3.12 (`CPLParseXMLString` + `GTiffDataset::ReadMetadata`).
+    text: Cow<'a, str>,
+    /// True when the raw `name` or accumulated body exceeded [`MAX_ITEM_BYTES`].
+    oversized: bool,
+}
+
+/// Iterator producing typed [`GdalMetadataItem`] values from a `GDAL_METADATA` XML payload.
+struct GdalMetadataItems<'a> {
+    tokens: XmlTokenizer<'a>,
+}
+
+impl<'a> GdalMetadataItems<'a> {
+    fn new(xml: &'a str) -> Self {
+        Self {
+            tokens: XmlTokenizer::new(xml),
+        }
+    }
+}
+
+impl<'a> Iterator for GdalMetadataItems<'a> {
+    type Item = GdalMetadataItem<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let event = self.tokens.next()?;
+            let XmlEvent::StartTag {
+                name: "Item",
+                raw_attrs,
+                empty,
+            } = event
+            else {
+                continue;
+            };
+            // Self-closing `<Item .../>` carries no body.
+            if empty {
+                continue;
             }
-        } else if b == b'"' || b == b'\'' {
-            quote = Some(b);
-        } else if b == b'>' {
-            return Some(i);
-        }
-    }
-    None
-}
 
-/// Find the next XML 1.0 `</Item` + optional ASCII whitespace + `>` end tag, returning
-/// `(body_end_offset, after_end_tag_offset)`.
-fn find_item_end_tag(s: &str) -> Option<(usize, usize)> {
-    let bytes = s.as_bytes();
-    let mut offset = 0;
-    while let Some(pos) = s[offset..].find("</Item") {
-        let start = offset + pos;
-        let mut i = start + 6;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i < bytes.len() && bytes[i] == b'>' {
-            return Some((start, i + 1));
-        }
-        offset = start + 6;
-    }
-    None
-}
+            let raw = parse_item_attrs(raw_attrs);
 
-/// Advance `rest` to the next non-self-closing `<Item ...>...</Item>` element,
-/// skipping XML comments (`<!-- ... -->`) and CDATA sections, and returning
-/// `(raw_attrs, trimmed_value)`.
-fn next_item<'a>(rest: &mut &'a str) -> Option<(&'a str, &'a str)> {
-    while let Some(lt) = rest.find('<') {
-        let after_lt = &rest[lt..];
-        if let Some(comment) = after_lt.strip_prefix("<!--") {
-            let Some(end) = comment.find("-->") else {
-                *rest = "";
-                return None;
-            };
-            *rest = &comment[end + 3..];
-            continue;
-        }
-        if let Some(cdata) = after_lt.strip_prefix("<![CDATA[") {
-            let Some(end) = cdata.find("]]>") else {
-                *rest = "";
-                return None;
-            };
-            *rest = &cdata[end + 3..];
-            continue;
-        }
-        if let Some(after_item) = after_lt.strip_prefix("<Item") {
-            let next_byte = after_item.as_bytes().first().copied();
-            if next_byte.is_some_and(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/') {
-                let tag_end = find_tag_end(after_item)?;
-                let raw_attrs = &after_item[..tag_end];
-                *rest = &after_item[tag_end + 1..];
-                // Self-closing `<Item .../>` has no body; do not swallow up to a later `</Item>`!
-                if raw_attrs.trim_end().ends_with('/') {
-                    continue;
+            // Accumulate body text/CDATA until the matching `</Item>`, staying bounded by
+            // `MAX_ITEM_BYTES`. Comments and PIs are skipped transparently by `XmlTokenizer`.
+            let mut single_text: Option<Cow<'a, str>> = None;
+            let mut owned_buf: Option<String> = None;
+            let mut oversized = raw.name.is_some_and(|n| n.len() > MAX_ITEM_BYTES);
+            let mut depth = 0usize;
+            let mut closed = false;
+
+            for ev in self.tokens.by_ref() {
+                match ev {
+                    XmlEvent::StartTag {
+                        name: "Item",
+                        empty: false,
+                        ..
+                    } => {
+                        depth += 1;
+                    }
+                    XmlEvent::EndTag { name: "Item" } => {
+                        if depth == 0 {
+                            closed = true;
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    XmlEvent::Text(chunk) if depth == 0 && !oversized => {
+                        let decoded = unescape_xml_once(chunk);
+                        push_body_chunk(&mut single_text, &mut owned_buf, &mut oversized, decoded);
+                    }
+                    XmlEvent::CData(chunk) if depth == 0 && !oversized => {
+                        push_body_chunk(
+                            &mut single_text,
+                            &mut owned_buf,
+                            &mut oversized,
+                            Cow::Borrowed(chunk),
+                        );
+                    }
+                    _ => {}
                 }
-                let (val_end, after_end) = find_item_end_tag(rest)?;
-                let val_str = rest[..val_end].trim();
-                *rest = &rest[after_end..];
-                return Some((raw_attrs, val_str));
             }
+
+            if !closed {
+                return None;
+            }
+
+            // Stage 1 result: strip leading ASCII whitespace while preserving trailing whitespace
+            // (matching GDAL 3.12's `CPLParseXMLString`), then apply GDAL's second entity-unescape
+            // pass (`GTiffDataset::ReadMetadata` -> `CPLUnescapeString(..., CPLES_XML)`).
+            let text = if oversized {
+                Cow::Borrowed("")
+            } else {
+                let stage1: Cow<'a, str> = match (owned_buf, single_text) {
+                    (Some(buf), _) => Cow::Owned(buf),
+                    (None, Some(c)) => c,
+                    (None, None) => Cow::Borrowed(""),
+                };
+                finalize_gdal_item_text(stage1)
+            };
+
+            let name = match raw.name {
+                Some(n) if !oversized => unescape_xml_once(n),
+                _ => Cow::Borrowed(""),
+            };
+            let domain = raw
+                .domain
+                .map(unescape_xml_once)
+                .unwrap_or(Cow::Borrowed(""));
+            let role = raw.role.map(unescape_xml_once).unwrap_or(Cow::Borrowed(""));
+            let sample = match raw.sample {
+                None => SampleScope::Dataset,
+                Some(s) => {
+                    let decoded = unescape_xml_once(s);
+                    match decoded.parse::<usize>() {
+                        Ok(idx) => SampleScope::Band(idx),
+                        Err(_) => SampleScope::Invalid,
+                    }
+                }
+            };
+
+            return Some(GdalMetadataItem {
+                name,
+                domain,
+                role,
+                sample,
+                text,
+                oversized,
+            });
         }
-        *rest = &after_lt[1..];
     }
-    None
 }
 
-/// Extract `<Item name="..." domain="RPC">...</Item>` entries and any `RPC_PIXEL_IS_AREA` flag
-/// from TIFF tag 42112 (`GDAL_METADATA`).
+/// Append a decoded text or CDATA chunk to the bounded item body accumulator.
+fn push_body_chunk<'a>(
+    single: &mut Option<Cow<'a, str>>,
+    owned: &mut Option<String>,
+    oversized: &mut bool,
+    chunk: Cow<'a, str>,
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    if let Some(buf) = owned.as_mut() {
+        if buf.len().saturating_add(chunk.len()) > MAX_ITEM_BYTES {
+            *oversized = true;
+            *owned = None;
+            return;
+        }
+        buf.push_str(&chunk);
+    } else if let Some(prev) = single.take() {
+        if prev.len().saturating_add(chunk.len()) > MAX_ITEM_BYTES {
+            *oversized = true;
+            return;
+        }
+        let mut buf = String::with_capacity(prev.len() + chunk.len());
+        buf.push_str(&prev);
+        buf.push_str(&chunk);
+        *owned = Some(buf);
+    } else if chunk.len() > MAX_ITEM_BYTES {
+        *oversized = true;
+    } else {
+        *single = Some(chunk);
+    }
+}
+
+/// Strip leading ASCII whitespace (preserving trailing whitespace) and apply GDAL's second
+/// `CPLUnescapeString(..., CPLES_XML)` pass.
+fn finalize_gdal_item_text(stage1: Cow<'_, str>) -> Cow<'_, str> {
+    match stage1 {
+        Cow::Borrowed(s) => {
+            let trimmed = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            unescape_xml_once(trimmed)
+        }
+        Cow::Owned(s) => {
+            let trimmed = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if trimmed.contains('&') {
+                Cow::Owned(unescape_xml_once(trimmed).into_owned())
+            } else if trimmed.len() == s.len() {
+                Cow::Owned(s)
+            } else {
+                Cow::Owned(trimmed.to_owned())
+            }
+        }
+    }
+}
+
+/// Extract dataset-scoped `<Item name="..." domain="RPC">...</Item>` entries and any
+/// dataset-scoped `RPC_PIXEL_IS_AREA` flag from TIFF tag 42112 (`GDAL_METADATA`).
+///
+/// Band-scoped items (any `<Item>` carrying a `sample` attribute) are ignored so band-level
+/// metadata cannot contaminate dataset-level RPC georeferencing.
 pub(crate) fn extract_gdal_rpc_items(xml: &str) -> (Vec<(String, String)>, bool) {
     const MAX_RPC_ITEMS: usize = 64;
-    const MAX_RPC_VALUE_BYTES: usize = 4096;
     let mut items = Vec::new();
     let mut pixel_is_area = false;
-    let mut rest = xml;
-    while let Some((attrs, val_str)) = next_item(&mut rest) {
-        let dom = extract_attr(attrs, "domain")
-            .map(unescape_xml_once)
-            .unwrap_or(Cow::Borrowed(""));
-        let Some(raw_name) = extract_attr(attrs, "name").filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if raw_name.len() > MAX_RPC_VALUE_BYTES || val_str.len() > MAX_RPC_VALUE_BYTES {
+    for item in GdalMetadataItems::new(xml) {
+        if item.sample != SampleScope::Dataset || item.oversized || item.name.is_empty() {
             continue;
         }
-        let name = unescape_xml_once(raw_name);
-        let val = unescape_gdal_item_value(val_str);
-        if name.eq_ignore_ascii_case("RPC_PIXEL_IS_AREA")
-            && (dom.is_empty() || dom.eq_ignore_ascii_case("RPC"))
+        let val = item.text.trim();
+        if item.name.eq_ignore_ascii_case("RPC_PIXEL_IS_AREA")
+            && (item.domain.is_empty() || item.domain.eq_ignore_ascii_case("RPC"))
         {
-            pixel_is_area = crate::rpc::parse_bool_flag(&val);
+            pixel_is_area = crate::rpc::parse_bool_flag(val);
         }
-        if dom.eq_ignore_ascii_case("RPC") && items.len() < MAX_RPC_ITEMS {
-            items.push((name.into_owned(), val.into_owned()));
+        if item.domain.eq_ignore_ascii_case("RPC") && items.len() < MAX_RPC_ITEMS {
+            items.push((item.name.into_owned(), val.to_owned()));
         }
     }
     (items, pixel_is_area)
 }
 
-/// Lightweight zero-dep extractor for `<Item name="..." sample="0">...</Item>`
-/// inside TIFF tag 42112 (`GDAL_METADATA`), writing directly into `bands`.
+/// Parse TIFF tag 42112 (`GDAL_METADATA`) into `bands`, charging retained allocations against
+/// `budget` (`max_metadata_bytes`).
+///
+/// Matches GDAL 3.12 (`GTiffDataset::ReadMetadata`) dispatch order:
+/// 1. Recognized band roles (`scale`, `offset`, `description`) with a valid `sample` index are
+///    applied regardless of `domain`.
+/// 2. Any other non-empty `role` (e.g. `role="unit"`, `role="unittype"`) is ignored rather than
+///    leaked into `Band::metadata()`.
+/// 3. Ordinary metadata (`role` empty) is retained only for the default domain (`domain` empty)
+///    and a valid in-range `sample` index.
 pub(crate) fn parse_gdal_metadata(
     xml: &str,
     bands: &mut [OwnedBand],
@@ -270,30 +541,19 @@ pub(crate) fn parse_gdal_metadata(
     max_limit: usize,
 ) -> Result<(), TiffError> {
     const MAX_META_ITEMS: usize = 256;
-    const MAX_META_VALUE_BYTES: usize = 4096;
     let mut stored_items = 0usize;
-    let mut rest = xml;
-    while let Some((attrs, val_str)) = next_item(&mut rest) {
-        // Ignore items belonging to a non-default GDAL metadata domain (e.g. domain="xml:ESRI").
-        if let Some(dom) = extract_attr(attrs, "domain")
-            && !dom.is_empty()
-        {
+
+    for item in GdalMetadataItems::new(xml) {
+        if item.oversized || item.name.is_empty() {
             continue;
         }
 
-        let Some(raw_name) = extract_attr(attrs, "name").filter(|s| !s.is_empty()) else {
-            continue;
-        };
-
-        let sample_idx = extract_attr(attrs, "sample").and_then(|s| s.parse::<usize>().ok());
-
-        // GDAL writes calibration as a per-sample role. Ordinary metadata
-        // may use the very same names at either dataset or band scope.
-        let role = extract_attr(attrs, "role").unwrap_or_default();
-        let is_scale = role.eq_ignore_ascii_case("scale");
-        if is_scale || role.eq_ignore_ascii_case("offset") {
-            if let Some(band) = sample_idx.and_then(|i| bands.get_mut(i))
-                && let Ok(v) = val_str.parse::<f64>()
+        // 1. Recognized band roles apply even when a non-default `domain` attribute is present.
+        let is_scale = item.role.eq_ignore_ascii_case("scale");
+        if is_scale || item.role.eq_ignore_ascii_case("offset") {
+            if let SampleScope::Band(idx) = item.sample
+                && let Some(band) = bands.get_mut(idx)
+                && let Ok(v) = item.text.trim().parse::<f64>()
                 && v.is_finite()
             {
                 if is_scale {
@@ -305,37 +565,41 @@ pub(crate) fn parse_gdal_metadata(
             continue;
         }
 
-        if raw_name.len() > MAX_META_VALUE_BYTES
-            || val_str.len() > MAX_META_VALUE_BYTES
-            || stored_items >= MAX_META_ITEMS
-        {
+        if item.role.eq_ignore_ascii_case("description") {
+            if stored_items >= MAX_META_ITEMS {
+                continue;
+            }
+            if let SampleScope::Band(idx) = item.sample
+                && let Some(band) = bands.get_mut(idx)
+            {
+                charge(budget, item.text.len(), max_limit)?;
+                band.description = item.text.into_owned();
+                stored_items += 1;
+            }
             continue;
         }
 
-        // GDAL unescapes XML attributes once (`CPLParseXMLString`) and element text twice
-        // (`CPLParseXMLString` + `CPLUnescapeString(..., CPLES_XML)`).
-        let name = unescape_xml_once(raw_name);
-        let val = unescape_gdal_item_value(val_str);
+        // 2. Any other non-empty role (e.g. `role="unit"`) must not leak into ordinary metadata.
+        if !item.role.is_empty() {
+            continue;
+        }
 
-        // GDAL writes band descriptions with `role="description"` and a `sample` index.
-        // Ordinary dataset or band tags named `DESCRIPTION` (without that role) are metadata.
-        if role.eq_ignore_ascii_case("description") {
-            if let Some(band) = sample_idx.and_then(|i| bands.get_mut(i)) {
-                charge(budget, val.len(), max_limit)?;
-                band.description = val.into_owned();
-                stored_items += 1;
-            }
-        } else if let Some(idx) = sample_idx
+        // 3. Ordinary metadata is filtered to the default domain and valid band scope.
+        if !item.domain.is_empty() || stored_items >= MAX_META_ITEMS {
+            continue;
+        }
+
+        if let SampleScope::Band(idx) = item.sample
             && idx < bands.len()
         {
             charge(
                 budget,
-                core::mem::size_of::<(String, String)>() + name.len() + val.len(),
+                core::mem::size_of::<(String, String)>() + item.name.len() + item.text.len(),
                 max_limit,
             )?;
             bands[idx]
                 .metadata
-                .push((name.into_owned(), val.into_owned()));
+                .push((item.name.into_owned(), item.text.into_owned()));
             stored_items += 1;
         }
     }

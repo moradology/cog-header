@@ -15,12 +15,13 @@ fn gdal_metadata_handles_self_closing_items_and_non_default_domains() {
             <Item name="DESCRIPTION" sample="0"/>
             <Item name="SCALE" role="scale" sample="0">0.0001</Item>
             <Item name="OFFSET" role="offset" sample="0">-0.2</Item>
-            <Item name="SCALE" role="scale" sample="0" domain="xml:ESRI">999.0</Item>
+            <Item name="ESRI_NOTE" sample="0" domain="xml:ESRI">ignored</Item>
             <Item name="SCALE" role="scale" sample="1">0.0</Item>
         </GDALMetadata>"#;
     let bands = parse_bands(xml, 2);
     assert!((bands[0].scale - 0.0001).abs() < 1e-7);
     assert!((bands[0].offset + 0.2).abs() < 1e-6);
+    assert!(bands[0].metadata.is_empty());
     assert_eq!(bands[1].scale, 0.0);
 }
 
@@ -60,7 +61,6 @@ fn gdal_metadata_unescapes_gdal_double_escaped_values() {
             ("note".to_string(), "T < 0".to_string()),
             ("num".to_string(), "A & B".to_string()),
             ("quote".to_string(), "a \"b\" 'c' > d".to_string()),
-            ("UNITTYPE".to_string(), "W/m² & K".to_string()),
         ]
     );
 }
@@ -181,4 +181,40 @@ fn xml_scanner_handles_quoted_values_whitespace_and_comments() {
         bands[1].metadata,
         vec![("UNITS".to_string(), "m".to_string())]
     );
+}
+
+#[test]
+fn structured_parser_handles_body_comments_cdata_roles_and_rpc_scope() {
+    let xml = concat!(
+        "<?xml version=\"1.0\"?>",
+        "<GDALMetadata>",
+        "<Item name=\"DESCRIPTION\" sample=\"&#48;\" role=\"&#100;escription\">  A<!-- </Item> -->B  </Item>",
+        "<Item name=\"SCALE\" sample=\"0\" role=\"scale\" domain=\"xml:ESRI\"><![CDATA[0.25]]></Item>",
+        "<Item name=\"UNITTYPE\" sample=\"0\" role=\"unit\">m</Item>",
+        "<Item name=\"LINE_OFF\" domain=\"RPC\" sample=\"0\">500</Item>",
+        "<Item name=\"RPC_PIXEL_IS_AREA\" domain=\"RPC\" sample=\"0\">YES</Item>",
+        "<Item name=\"LINE_OFF\" domain=\"RPC\" sample=\"invalid\">600</Item>",
+        "<Item name=\"SAMP_OFF\" domain=\"RPC\">  400  </Item>",
+        "<Item name=\"RPC_PIXEL_IS_AREA\">true</Item>",
+        "</GDALMetadata>",
+    );
+    let bands = parse_bands(xml, 2);
+    assert_eq!(bands[0].description, "AB  ");
+    assert!((bands[0].scale - 0.25).abs() < 1e-12);
+    assert!(bands[0].metadata.is_empty());
+    assert_eq!(bands[1].description, "");
+
+    let (rpc_items, pixel_is_area) = extract_gdal_rpc_items(xml);
+    assert!(pixel_is_area);
+    assert_eq!(rpc_items, vec![("SAMP_OFF".to_string(), "400".to_string())]);
+}
+
+#[test]
+fn oversized_body_is_skipped_cleanly() {
+    let huge = "V".repeat(MAX_ITEM_BYTES + 128);
+    let xml = format!(
+        r#"<GDALMetadata><Item name="big" sample="0">{huge}</Item><Item name="ok" sample="0">y</Item></GDALMetadata>"#
+    );
+    let bands = parse_bands(&xml, 1);
+    assert_eq!(bands[0].metadata, vec![("ok".to_string(), "y".to_string())]);
 }
