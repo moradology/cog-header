@@ -74,6 +74,7 @@ fuzz_target!(|data: &[u8]| {
             .map(|g| {
                 g.index().levels().map(retained).sum::<usize>()
                     + g.gdal_metadata().map_or(0, str::len)
+                    + g.index().nodata().map_or(0, |n| n.raw().len())
                     + g.index().bands().len() * PER_BAND_BYTES
             })
             .sum();
