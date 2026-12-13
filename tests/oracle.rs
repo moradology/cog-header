@@ -246,3 +246,20 @@ fn differential_oracle() {
     eprintln!("compared {} fixtures", names.len());
     assert!(failures.is_empty(), "oracle mismatches:\n{failures}");
 }
+
+#[test]
+#[ignore = "tracks #42: tests/oracle.rs same() accepts off-by-1+ integer byte offsets and compares inf == finite as true"]
+fn issue_42_oracle_same_rejects_off_by_one_offsets_and_inf_vs_finite() {
+    assert!(
+        !same("1000000000 4096", "1000000001 4096"),
+        "same() must not accept off-by-1 integer byte offsets"
+    );
+    assert!(
+        !same("inf", "123"),
+        "same() must not compare inf == finite as true"
+    );
+    assert!(
+        !same("inf", "-inf"),
+        "same() must not compare inf == -inf as true"
+    );
+}

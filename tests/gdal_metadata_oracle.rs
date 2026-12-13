@@ -702,3 +702,71 @@ fn gdal_metadata_seeded_description_role_oracle() {
             .join("\n")
     );
 }
+
+/// Regression oracle for #52 (part 1): GDAL 3.12.2 applies recognized band roles
+/// (`description`, `scale`, `offset`) even when a non-default `domain` attribute is present.
+#[test]
+#[ignore = "tracks #52: non-default domain suppresses band roles"]
+fn gdal_metadata_domain_qualified_band_roles_match_gdal_3_12_52() {
+    let xml = r#"<GDALMetadata>
+        <Item name="DESCRIPTION" sample="0" role="description" domain="xml:ESRI">Red</Item>
+        <Item name="SCALE" sample="0" role="scale" domain="xml:ESRI">999.0</Item>
+    </GDALMetadata>"#;
+    let idx = parse_cog(&build_tiff_with_gdal_metadata(1, xml)).unwrap();
+    let b0 = idx.band(0).unwrap();
+    assert_eq!(b0.description(), "Red");
+    assert!((b0.scale() - 999.0).abs() < 1e-12);
+}
+
+/// Regression oracle for #52 (part 2): non-empty `role="..."` items other than
+/// `scale`/`offset`/`description` (such as `role="unit"`) must not leak into `Band::metadata()`.
+#[test]
+#[ignore = "tracks #52: non-empty role items like role=unit leak into Band::metadata()"]
+fn gdal_metadata_role_unit_does_not_leak_into_band_metadata_52() {
+    let xml = r#"<GDALMetadata>
+        <Item name="UNITTYPE" sample="0" role="unit">m</Item>
+    </GDALMetadata>"#;
+    let idx = parse_cog(&build_tiff_with_gdal_metadata(1, xml)).unwrap();
+    let b0 = idx.band(0).unwrap();
+    assert!(
+        b0.metadata().is_empty(),
+        "role=unit must not leak into ordinary band metadata, got {:?}",
+        b0.metadata()
+    );
+}
+
+/// Regression oracle for #53: band-scoped RPC items (`sample="0"`) belong to band tags,
+/// not dataset-level RPC georeferencing (`RpcState::Absent`).
+#[test]
+#[ignore = "tracks #53: band-scoped RPC items contaminate dataset RPC georeferencing"]
+fn gdal_metadata_band_scoped_rpc_does_not_contaminate_dataset_53() {
+    let xml = r#"<GDALMetadata>
+        <Item name="LINE_OFF" domain="RPC" sample="0">500</Item>
+    </GDALMetadata>"#;
+    let idx = parse_cog(&build_tiff_with_gdal_metadata(1, xml)).unwrap();
+    assert!(
+        matches!(idx.rpc(), cog_header::RpcState::Absent),
+        "expected RpcState::Absent, got {:?}",
+        idx.rpc()
+    );
+}
+
+/// Regression oracle for #54: XML entities in `role`/`sample`/calibration values must be
+/// decoded, and trailing whitespace in descriptions/metadata must be preserved like GDAL 3.12.2.
+#[test]
+#[ignore = "tracks #54: XML entities in role/sample/scale undecoded and trailing whitespace stripped"]
+fn gdal_metadata_entities_and_trailing_whitespace_match_gdal_3_12_54() {
+    let xml = r#"<GDALMetadata>
+        <Item name="DESCRIPTION" sample="&#48;" role="&#100;escription">  Red  </Item>
+        <Item name="SCALE" sample="&#48;" role="scale">&#50;.5</Item>
+        <Item name="LABEL" sample="0">  Blue  </Item>
+    </GDALMetadata>"#;
+    let idx = parse_cog(&build_tiff_with_gdal_metadata(1, xml)).unwrap();
+    let b0 = idx.band(0).unwrap();
+    assert_eq!(b0.description(), "Red  ");
+    assert!((b0.scale() - 2.5).abs() < 1e-12);
+    assert_eq!(
+        b0.metadata(),
+        &[("LABEL".to_string(), "Blue  ".to_string())]
+    );
+}
