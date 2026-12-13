@@ -471,3 +471,234 @@ fn gdal_metadata_seeded_xml10_sweep() {
             .join("\n")
     );
 }
+
+#[test]
+fn gdal_metadata_description_role_separation_matches_gdal_3_12() {
+    // Ground-truth expectations verified against GDAL 3.12 / rasterio on 2-band GeoTIFFs:
+    // - Only `role="description"` (case-insensitive) with a valid `sample` sets `band.description`.
+    // - Plain `<Item name="DESCRIPTION" sample="N">...</Item>` is ordinary band metadata and
+    //   never sets or overwrites `band.description`.
+    // - Dataset-level `<Item name="DESCRIPTION">...</Item>` (or `role="description"` without
+    //   `sample`) never broadcasts into any band's `description`.
+    // - `<Item name="FOO" sample="0" role="description">...</Item>` sets band 0's description
+    //   and is not emitted as ordinary band metadata.
+    struct Case {
+        name: &'static str,
+        xml: &'static str,
+        want_desc: [&'static str; 2],
+        want_meta0: &'static [(&'static str, &'static str)],
+        want_meta1: &'static [(&'static str, &'static str)],
+    }
+
+    let cases = [
+        Case {
+            name: "role_desc_only",
+            xml: r#"<GDALMetadata><Item name="DESCRIPTION" sample="0" role="description">Red</Item></GDALMetadata>"#,
+            want_desc: ["Red", ""],
+            want_meta0: &[],
+            want_meta1: &[],
+        },
+        Case {
+            name: "plain_band_desc_only",
+            xml: r#"<GDALMetadata><Item name="DESCRIPTION" sample="0">band_tag</Item></GDALMetadata>"#,
+            want_desc: ["", ""],
+            want_meta0: &[("DESCRIPTION", "band_tag")],
+            want_meta1: &[],
+        },
+        Case {
+            name: "plain_ds_desc_only",
+            xml: r#"<GDALMetadata><Item name="DESCRIPTION">ds_tag</Item></GDALMetadata>"#,
+            want_desc: ["", ""],
+            want_meta0: &[],
+            want_meta1: &[],
+        },
+        Case {
+            name: "role_then_plain_band_desc",
+            xml: r#"<GDALMetadata><Item name="DESCRIPTION" sample="0" role="description">Red</Item><Item name="DESCRIPTION" sample="0">band_tag</Item></GDALMetadata>"#,
+            want_desc: ["Red", ""],
+            want_meta0: &[("DESCRIPTION", "band_tag")],
+            want_meta1: &[],
+        },
+        Case {
+            name: "plain_band_desc_then_role",
+            xml: r#"<GDALMetadata><Item name="DESCRIPTION" sample="0">band_tag</Item><Item name="DESCRIPTION" sample="0" role="description">Red</Item></GDALMetadata>"#,
+            want_desc: ["Red", ""],
+            want_meta0: &[("DESCRIPTION", "band_tag")],
+            want_meta1: &[],
+        },
+        Case {
+            name: "ds_desc_then_role_desc",
+            xml: r#"<GDALMetadata><Item name="DESCRIPTION">ds_tag</Item><Item name="DESCRIPTION" sample="0" role="description">Red</Item></GDALMetadata>"#,
+            want_desc: ["Red", ""],
+            want_meta0: &[],
+            want_meta1: &[],
+        },
+        Case {
+            name: "role_desc_without_sample",
+            xml: r#"<GDALMetadata><Item name="DESCRIPTION" role="description">no_sample</Item></GDALMetadata>"#,
+            want_desc: ["", ""],
+            want_meta0: &[],
+            want_meta1: &[],
+        },
+        Case {
+            name: "role_desc_with_custom_name",
+            xml: r#"<GDALMetadata><Item name="FOO" sample="0" role="description">FromFoo</Item></GDALMetadata>"#,
+            want_desc: ["FromFoo", ""],
+            want_meta0: &[],
+            want_meta1: &[],
+        },
+        Case {
+            name: "role_desc_uppercase_and_escaped",
+            xml: r#"<GDALMetadata><Item name="DESCRIPTION" sample="1" role="DESCRIPTION">NIR &amp;amp; &amp;lt;1&amp;gt;</Item></GDALMetadata>"#,
+            want_desc: ["", "NIR & <1>"],
+            want_meta0: &[],
+            want_meta1: &[],
+        },
+    ];
+
+    let mut failures = Vec::new();
+    for case in &cases {
+        let idx = parse_cog(&build_tiff_with_gdal_metadata(2, case.xml)).unwrap();
+        let b0 = idx.band(0).unwrap();
+        let b1 = idx.band(1).unwrap();
+        let got_desc = [b0.description(), b1.description()];
+        let want_m0: Vec<(String, String)> = case
+            .want_meta0
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let want_m1: Vec<(String, String)> = case
+            .want_meta1
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        if got_desc != case.want_desc
+            || b0.metadata() != want_m0.as_slice()
+            || b1.metadata() != want_m1.as_slice()
+        {
+            failures.push(format!(
+                "{}: desc got={:?} want={:?}; m0 got={:?} want={:?}; m1 got={:?} want={:?}",
+                case.name,
+                got_desc,
+                case.want_desc,
+                b0.metadata(),
+                want_m0,
+                b1.metadata(),
+                want_m1
+            ));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "GDAL_METADATA description-role separation: {}/{} cases failed:\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn gdal_metadata_seeded_description_role_oracle() {
+    const DESC_SEED: u64 = 2026_1213_1140;
+    let mut rng = SplitMix64::new(DESC_SEED);
+    let mut checks = 0usize;
+    let mut failures = Vec::new();
+
+    for case in 0..200 {
+        checks += 1;
+        let n_bands = 1 + rng.usize(4);
+        let n_items = 2 + rng.usize(8);
+        let mut expected_desc = vec![String::new(); n_bands];
+        let mut expected_meta: Vec<Vec<(String, String)>> = vec![Vec::new(); n_bands];
+
+        let mut xml = String::from("<GDALMetadata>");
+        for item_i in 0..n_items {
+            let band = rng.usize(n_bands);
+            let kind = rng.usize(6);
+            match kind {
+                0 => {
+                    // Valid per-band role="description" (standard name)
+                    let v = format!("desc_{case}_{item_i}");
+                    let role = if rng.bool() {
+                        "description"
+                    } else {
+                        "DESCRIPTION"
+                    };
+                    xml.push_str(&format!(
+                        r#"<Item name="DESCRIPTION" sample="{band}" role="{role}">{v}</Item>"#
+                    ));
+                    expected_desc[band] = v;
+                }
+                1 => {
+                    // Valid per-band role="description" with custom name
+                    let v = format!("custom_{case}_{item_i}");
+                    xml.push_str(&format!(
+                        r#"<Item name="BAND_LABEL" sample="{band}" role="description">{v}</Item>"#
+                    ));
+                    expected_desc[band] = v;
+                }
+                2 => {
+                    // Ordinary band metadata tag named DESCRIPTION (no role)
+                    let v = format!("tag_{case}_{item_i}");
+                    let key = if rng.bool() {
+                        "DESCRIPTION"
+                    } else {
+                        "description"
+                    };
+                    xml.push_str(&format!(r#"<Item name="{key}" sample="{band}">{v}</Item>"#));
+                    expected_meta[band].push((key.to_string(), v));
+                }
+                3 => {
+                    // Dataset-level ordinary DESCRIPTION tag (no sample, no role): must not broadcast
+                    xml.push_str(&format!(
+                        r#"<Item name="DESCRIPTION">ds_{case}_{item_i}</Item>"#
+                    ));
+                }
+                4 => {
+                    // role="description" without sample: must not broadcast or leak to band metadata
+                    xml.push_str(&format!(
+                        r#"<Item name="DESCRIPTION" role="description">orphan_{case}_{item_i}</Item>"#
+                    ));
+                }
+                _ => {
+                    // Non-default domain role="description": must be ignored
+                    xml.push_str(&format!(
+                        r#"<Item name="DESCRIPTION" sample="{band}" role="description" domain="xml:ESRI">esri_{case}_{item_i}</Item>"#
+                    ));
+                }
+            }
+        }
+        xml.push_str("</GDALMetadata>");
+
+        let idx = parse_cog(&build_tiff_with_gdal_metadata(n_bands as u16, &xml)).unwrap();
+        for b in 0..n_bands {
+            let band = idx.band(b as u16).unwrap();
+            if band.description() != expected_desc[b]
+                || band.metadata() != expected_meta[b].as_slice()
+            {
+                failures.push(format!(
+                    "case {case} band {b}: desc got={:?} want={:?}, meta got={:?} want={:?}",
+                    band.description(),
+                    expected_desc[b],
+                    band.metadata(),
+                    expected_meta[b]
+                ));
+                break;
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "seeded description-role oracle (seed {DESC_SEED}): {}/{} cases failed (first 5):\n{}",
+        failures.len(),
+        checks,
+        failures
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}

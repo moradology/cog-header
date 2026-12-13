@@ -317,26 +317,14 @@ pub(crate) fn parse_gdal_metadata(
         let name = unescape_xml_once(raw_name);
         let val = unescape_gdal_item_value(val_str);
 
-        if name.eq_ignore_ascii_case("DESCRIPTION") {
-            match sample_idx {
-                Some(idx) if idx < bands.len() => {
-                    charge(budget, val.len(), max_limit)?;
-                    bands[idx].description = val.into_owned();
-                }
-                None => {
-                    const MAX_BROADCAST_DESC_BYTES: usize = 256 * 1024;
-                    let mut broadcast = MAX_BROADCAST_DESC_BYTES;
-                    for b in bands.iter_mut() {
-                        if b.description.is_empty() && broadcast >= val.len() {
-                            charge(budget, val.len(), max_limit)?;
-                            b.description = val.to_string();
-                            broadcast -= val.len();
-                        }
-                    }
-                }
-                _ => {}
+        // GDAL writes band descriptions with `role="description"` and a `sample` index.
+        // Ordinary dataset or band tags named `DESCRIPTION` (without that role) are metadata.
+        if role.eq_ignore_ascii_case("description") {
+            if let Some(band) = sample_idx.and_then(|i| bands.get_mut(i)) {
+                charge(budget, val.len(), max_limit)?;
+                band.description = val.into_owned();
+                stored_items += 1;
             }
-            stored_items += 1;
         } else if let Some(idx) = sample_idx
             && idx < bands.len()
         {

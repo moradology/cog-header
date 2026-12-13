@@ -133,6 +133,26 @@ fn ordinary_tags_do_not_override_calibration_or_broadcast() {
 }
 
 #[test]
+fn ordinary_description_tags_do_not_override_or_broadcast() {
+    let xml = r#"<GDALMetadata>
+        <Item name="DESCRIPTION">dataset_note</Item>
+        <Item name="DESCRIPTION" role="description">orphan_role</Item>
+        <Item name="DESCRIPTION" sample="0" role="description">Red</Item>
+        <Item name="DESCRIPTION" sample="0">band_tag</Item>
+        <Item name="LABEL" sample="1" role="description">Green</Item>
+        <Item name="DESCRIPTION" sample="invalid" role="description">Bad</Item>
+    </GDALMetadata>"#;
+    let bands = parse_bands(xml, 2);
+    assert_eq!(bands[0].description, "Red");
+    assert_eq!(
+        bands[0].metadata,
+        vec![("DESCRIPTION".to_string(), "band_tag".to_string())]
+    );
+    assert_eq!(bands[1].description, "Green");
+    assert!(bands[1].metadata.is_empty());
+}
+
+#[test]
 fn xml_scanner_handles_quoted_values_whitespace_and_comments() {
     let xml = concat!(
         "<GDALMetadata>",
