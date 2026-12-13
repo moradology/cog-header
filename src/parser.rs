@@ -475,15 +475,37 @@ impl TagEntry {
     }
 }
 
-fn geo_key_short(tiff_tag_loc: u16, count: u16, val_or_offset: u16) -> Result<u16, TiffError> {
-    if tiff_tag_loc != 0 || count != 1 {
+fn geo_key_short(
+    tiff_tag_loc: u16,
+    count: u16,
+    val_or_offset: u16,
+    raw_keys: &[u16],
+) -> Result<u16, TiffError> {
+    if count != 1 {
         return Err(TiffError::Corrupt {
-            what: "scalar SHORT GeoKey must use inline location 0 with count 1",
+            what: "scalar SHORT GeoKey must have count 1",
             tag: Some(TAG_GEO_KEY_DIRECTORY),
             ifd_offset: None,
         });
     }
-    Ok(val_or_offset)
+    if tiff_tag_loc == 0 {
+        return Ok(val_or_offset);
+    }
+    if tiff_tag_loc == TAG_GEO_KEY_DIRECTORY {
+        return raw_keys
+            .get(val_or_offset as usize)
+            .copied()
+            .ok_or(TiffError::Corrupt {
+                what: "SHORT GeoKey offset out of bounds of GeoKeyDirectory",
+                tag: Some(TAG_GEO_KEY_DIRECTORY),
+                ifd_offset: None,
+            });
+    }
+    Err(TiffError::Corrupt {
+        what: "scalar SHORT GeoKey must use inline location 0 or GeoKeyDirectory",
+        tag: Some(TAG_GEO_KEY_DIRECTORY),
+        ifd_offset: None,
+    })
 }
 
 fn geo_key_double(
@@ -578,7 +600,7 @@ fn parse_geo_keys(
         let count = entry[2];
         let val_or_offset = entry[3];
 
-        let get_short = || geo_key_short(tiff_tag_loc, count, val_or_offset);
+        let get_short = || geo_key_short(tiff_tag_loc, count, val_or_offset, raw_keys);
         let get_double = || geo_key_double(tiff_tag_loc, count, val_or_offset, double_params);
         let get_ascii = || geo_key_ascii(tiff_tag_loc, count, val_or_offset, ascii_params);
 

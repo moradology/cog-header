@@ -2456,3 +2456,16 @@ fn parse_geo_keys_validates_directory_length_and_scalar_counts() {
     let gk = parse_geo_keys(&unknown_array, &[0.0; 7], None).unwrap();
     assert_eq!(gk.geographic_type, Some(4326));
 }
+
+#[test]
+fn geo_key_short_accepts_spec_legal_geokeydirectory_location() {
+    // GeoTIFF allows a SHORT GeoKey to store its value in GeoKeyDirectoryTag (34735)
+    // indexed by val_or_offset. Here offset 8 holds EPSG:32610.
+    let raw_keys: [u16; 9] = [1, 1, 0, 1, 3072, TAG_GEO_KEY_DIRECTORY, 1, 8, 32610];
+    let gk = parse_geo_keys(&raw_keys, &[], None).unwrap();
+    assert_eq!(gk.projected_cs_type, Some(32610));
+
+    // Out-of-bounds offset in GeoKeyDirectoryTag must still be rejected.
+    let oob_keys: [u16; 8] = [1, 1, 0, 1, 3072, TAG_GEO_KEY_DIRECTORY, 1, 8];
+    assert!(parse_geo_keys(&oob_keys, &[], None).is_err());
+}
