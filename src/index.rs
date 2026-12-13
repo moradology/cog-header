@@ -170,7 +170,8 @@ pub struct OwnedBand {
     /// GDAL band offset (default `0.0`). The `offset` role sets this value.
     /// Compute physical samples as `raw * scale + offset`.
     pub offset: f64,
-    /// `DESCRIPTION`, empty when absent.
+    /// GDAL band description (empty when absent). Only the `description` role sets this value.
+    /// A plain `DESCRIPTION` band tag is metadata.
     pub description: String,
     /// Other `(name, value)` items for this band, in file order.
     pub metadata: Vec<(String, String)>,
@@ -208,7 +209,8 @@ impl<'a> Band<'a> {
         self.info.offset
     }
 
-    /// `DESCRIPTION`, empty when absent.
+    /// GDAL band description (empty when absent). Only the `description` role sets this value.
+    /// A plain `DESCRIPTION` band tag is metadata.
     #[inline]
     pub fn description(self) -> &'a str {
         &self.info.description

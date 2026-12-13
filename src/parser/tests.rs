@@ -1826,7 +1826,7 @@ fn scale_offset_and_band_metadata_come_from_gdal_metadata() {
         "<GDALMetadata>",
         "<Item name=\"SCALE\" role=\"scale\" sample=\"1\">0.5</Item>",
         "<Item name=\"OFFSET\" role=\"offset\" sample=\"1\">-3</Item>",
-        "<Item name=\"DESCRIPTION\" sample=\"0\">red</Item>",
+        "<Item name=\"DESCRIPTION\" role=\"description\" sample=\"0\">red</Item>",
         "<Item name=\"UNITS\" sample=\"2\">m</Item>",
         "</GDALMetadata>"
     );
