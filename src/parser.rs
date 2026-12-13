@@ -475,100 +475,156 @@ impl TagEntry {
     }
 }
 
-fn parse_geo_keys(raw_keys: &[u16], double_params: &[f64], ascii_params: Option<&[u8]>) -> GeoKeys {
-    let mut gk = GeoKeys::default();
+fn geo_key_short(tiff_tag_loc: u16, count: u16, val_or_offset: u16) -> Result<u16, TiffError> {
+    if tiff_tag_loc != 0 || count != 1 {
+        return Err(TiffError::Corrupt {
+            what: "scalar SHORT GeoKey must use inline location 0 with count 1",
+            tag: Some(TAG_GEO_KEY_DIRECTORY),
+            ifd_offset: None,
+        });
+    }
+    Ok(val_or_offset)
+}
+
+fn geo_key_double(
+    tiff_tag_loc: u16,
+    count: u16,
+    val_or_offset: u16,
+    double_params: &[f64],
+) -> Result<f64, TiffError> {
+    if tiff_tag_loc != TAG_GEO_DOUBLE_PARAMS || count != 1 {
+        return Err(TiffError::Corrupt {
+            what: "scalar DOUBLE GeoKey must reference GeoDoubleParams with count 1",
+            tag: Some(TAG_GEO_KEY_DIRECTORY),
+            ifd_offset: None,
+        });
+    }
+    double_params
+        .get(val_or_offset as usize)
+        .copied()
+        .ok_or(TiffError::Corrupt {
+            what: "DOUBLE GeoKey offset out of bounds of GeoDoubleParams",
+            tag: Some(TAG_GEO_DOUBLE_PARAMS),
+            ifd_offset: None,
+        })
+}
+
+fn geo_key_ascii(
+    tiff_tag_loc: u16,
+    count: u16,
+    val_or_offset: u16,
+    ascii_params: Option<&[u8]>,
+) -> Result<Option<String>, TiffError> {
+    if tiff_tag_loc != TAG_GEO_ASCII_PARAMS {
+        return Err(TiffError::Corrupt {
+            what: "ASCII GeoKey must reference GeoAsciiParams",
+            tag: Some(TAG_GEO_KEY_DIRECTORY),
+            ifd_offset: None,
+        });
+    }
+    let bytes = ascii_params.ok_or(TiffError::Corrupt {
+        what: "ASCII GeoKey references missing GeoAsciiParams",
+        tag: Some(TAG_GEO_ASCII_PARAMS),
+        ifd_offset: None,
+    })?;
+    let start = val_or_offset as usize;
+    let slice = start
+        .checked_add(count as usize)
+        .and_then(|end| bytes.get(start..end))
+        .ok_or(TiffError::Corrupt {
+            what: "ASCII GeoKey slice out of bounds of GeoAsciiParams",
+            tag: Some(TAG_GEO_ASCII_PARAMS),
+            ifd_offset: None,
+        })?;
+    let up_to_nul = slice.split(|&b| b == 0).next().unwrap_or(slice);
+    let text = String::from_utf8_lossy(up_to_nul);
+    let trimmed = text.trim_end_matches('|').trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+}
+
+fn parse_geo_keys(
+    raw_keys: &[u16],
+    double_params: &[f64],
+    ascii_params: Option<&[u8]>,
+) -> Result<GeoKeys, TiffError> {
     if raw_keys.len() < 4 {
-        return gk;
+        return Err(TiffError::Corrupt {
+            what: "GeoKeyDirectory header shorter than 4 entries",
+            tag: Some(TAG_GEO_KEY_DIRECTORY),
+            ifd_offset: None,
+        });
     }
     let num_keys = raw_keys[3] as usize;
-    for i in 0..num_keys {
-        let base = 4 + i * 4;
-        if base + 3 >= raw_keys.len() {
-            break;
-        }
-        let key_id = raw_keys[base];
-        let tiff_tag_loc = raw_keys[base + 1];
-        let count = raw_keys[base + 2];
-        let val_or_offset = raw_keys[base + 3];
+    let required_len = num_keys
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(4))
+        .ok_or(TiffError::Corrupt {
+            what: "GeoKeyDirectory length overflow",
+            tag: Some(TAG_GEO_KEY_DIRECTORY),
+            ifd_offset: None,
+        })?;
+    if raw_keys.len() < required_len {
+        return Err(TiffError::Corrupt {
+            what: "GeoKeyDirectory truncated before declared key count",
+            tag: Some(TAG_GEO_KEY_DIRECTORY),
+            ifd_offset: None,
+        });
+    }
 
-        let get_double = || -> Option<f64> {
-            if tiff_tag_loc == TAG_GEO_DOUBLE_PARAMS {
-                double_params.get(val_or_offset as usize).copied()
-            } else {
-                None
-            }
-        };
+    let mut gk = GeoKeys::default();
+    for entry in raw_keys[4..required_len].as_chunks::<4>().0 {
+        let key_id = entry[0];
+        let tiff_tag_loc = entry[1];
+        let count = entry[2];
+        let val_or_offset = entry[3];
 
-        let get_ascii = || -> Option<String> {
-            if tiff_tag_loc == TAG_GEO_ASCII_PARAMS {
-                let bytes = ascii_params?;
-                let start = val_or_offset as usize;
-                let end = start.checked_add(count as usize)?;
-                let slice = bytes.get(start..end)?;
-                let up_to_nul = slice.split(|&b| b == 0).next().unwrap_or(slice);
-                let text = String::from_utf8_lossy(up_to_nul);
-                let trimmed = text.trim_end_matches('|').trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            } else {
-                None
-            }
-        };
+        let get_short = || geo_key_short(tiff_tag_loc, count, val_or_offset);
+        let get_double = || geo_key_double(tiff_tag_loc, count, val_or_offset, double_params);
+        let get_ascii = || geo_key_ascii(tiff_tag_loc, count, val_or_offset, ascii_params);
 
         match key_id {
-            GEOKEY_GT_MODEL_TYPE if tiff_tag_loc == 0 => gk.model_type = Some(val_or_offset),
-            GEOKEY_GT_RASTER_TYPE if tiff_tag_loc == 0 => gk.raster_type = Some(val_or_offset),
-            GEOKEY_GT_CITATION => gk.gt_citation = get_ascii(),
-            GEOKEY_GEOGRAPHIC_TYPE if tiff_tag_loc == 0 => gk.geographic_type = Some(val_or_offset),
-            GEOKEY_GEOG_GEODETIC_DATUM if tiff_tag_loc == 0 => {
-                gk.geodetic_datum = Some(val_or_offset);
-            }
-            GEOKEY_GEOG_PRIME_MERIDIAN if tiff_tag_loc == 0 => {
-                gk.prime_meridian = Some(val_or_offset);
-            }
-            GEOKEY_GEOG_ANGULAR_UNITS if tiff_tag_loc == 0 => {
-                gk.geog_angular_units = Some(val_or_offset);
-            }
-            GEOKEY_GEOG_ELLIPSOID if tiff_tag_loc == 0 => gk.ellipsoid = Some(val_or_offset),
-            GEOKEY_GEOG_SEMI_MAJOR_AXIS => gk.semi_major_axis = get_double(),
-            GEOKEY_GEOG_SEMI_MINOR_AXIS => gk.semi_minor_axis = get_double(),
-            GEOKEY_GEOG_INV_FLATTENING => gk.inv_flattening = get_double(),
-            GEOKEY_GEOG_PRIME_MERIDIAN_LONG => gk.prime_meridian_long = get_double(),
-            GEOKEY_PROJECTED_CS_TYPE if tiff_tag_loc == 0 => {
-                gk.projected_cs_type = Some(val_or_offset);
-            }
-            GEOKEY_PCS_CITATION => gk.pcs_citation = get_ascii(),
-            GEOKEY_PROJECTION if tiff_tag_loc == 0 => gk.projection_code = Some(val_or_offset),
-            GEOKEY_PROJ_COORD_TRANS if tiff_tag_loc == 0 => {
-                gk.proj_coord_trans = Some(val_or_offset);
-            }
-            GEOKEY_PROJ_LINEAR_UNITS if tiff_tag_loc == 0 => {
-                gk.proj_linear_units = Some(val_or_offset);
-            }
-            GEOKEY_PROJ_STD_PARALLEL_1 => gk.std_parallel_1 = get_double(),
-            GEOKEY_PROJ_STD_PARALLEL_2 => gk.std_parallel_2 = get_double(),
-            GEOKEY_PROJ_NAT_ORIGIN_LONG => gk.nat_origin_long = get_double(),
-            GEOKEY_PROJ_NAT_ORIGIN_LAT => gk.nat_origin_lat = get_double(),
-            GEOKEY_PROJ_FALSE_EASTING => gk.false_easting = get_double(),
-            GEOKEY_PROJ_FALSE_NORTHING => gk.false_northing = get_double(),
-            GEOKEY_PROJ_FALSE_ORIGIN_LONG => gk.false_origin_long = get_double(),
-            GEOKEY_PROJ_FALSE_ORIGIN_LAT => gk.false_origin_lat = get_double(),
-            GEOKEY_PROJ_FALSE_ORIGIN_EASTING => gk.false_origin_easting = get_double(),
-            GEOKEY_PROJ_FALSE_ORIGIN_NORTHING => gk.false_origin_northing = get_double(),
-            GEOKEY_PROJ_CENTER_LONG => gk.center_long = get_double(),
-            GEOKEY_PROJ_CENTER_LAT => gk.center_lat = get_double(),
-            GEOKEY_PROJ_CENTER_EASTING => gk.center_easting = get_double(),
-            GEOKEY_PROJ_CENTER_NORTHING => gk.center_northing = get_double(),
-            GEOKEY_PROJ_SCALE_AT_NAT_ORIGIN => gk.scale_at_nat_origin = get_double(),
-            GEOKEY_PROJ_SCALE_AT_CENTER => gk.scale_at_center = get_double(),
-            GEOKEY_PROJ_AZIMUTH_ANGLE => gk.azimuth_angle = get_double(),
-            GEOKEY_PROJ_STRAIGHT_VERT_POLE_LONG => gk.straight_vert_pole_long = get_double(),
-            GEOKEY_PROJ_RECTIFIED_GRID_ANGLE => gk.rectified_grid_angle = get_double(),
-            GEOKEY_VERTICAL_CS_TYPE if tiff_tag_loc == 0 => gk.vertical_type = Some(val_or_offset),
-            GEOKEY_VERTICAL_UNITS if tiff_tag_loc == 0 => gk.vertical_units = Some(val_or_offset),
+            GEOKEY_GT_MODEL_TYPE => gk.model_type = Some(get_short()?),
+            GEOKEY_GT_RASTER_TYPE => gk.raster_type = Some(get_short()?),
+            GEOKEY_GT_CITATION => gk.gt_citation = get_ascii()?,
+            GEOKEY_GEOGRAPHIC_TYPE => gk.geographic_type = Some(get_short()?),
+            GEOKEY_GEOG_GEODETIC_DATUM => gk.geodetic_datum = Some(get_short()?),
+            GEOKEY_GEOG_PRIME_MERIDIAN => gk.prime_meridian = Some(get_short()?),
+            GEOKEY_GEOG_ANGULAR_UNITS => gk.geog_angular_units = Some(get_short()?),
+            GEOKEY_GEOG_ELLIPSOID => gk.ellipsoid = Some(get_short()?),
+            GEOKEY_GEOG_SEMI_MAJOR_AXIS => gk.semi_major_axis = Some(get_double()?),
+            GEOKEY_GEOG_SEMI_MINOR_AXIS => gk.semi_minor_axis = Some(get_double()?),
+            GEOKEY_GEOG_INV_FLATTENING => gk.inv_flattening = Some(get_double()?),
+            GEOKEY_GEOG_PRIME_MERIDIAN_LONG => gk.prime_meridian_long = Some(get_double()?),
+            GEOKEY_PROJECTED_CS_TYPE => gk.projected_cs_type = Some(get_short()?),
+            GEOKEY_PCS_CITATION => gk.pcs_citation = get_ascii()?,
+            GEOKEY_PROJECTION => gk.projection_code = Some(get_short()?),
+            GEOKEY_PROJ_COORD_TRANS => gk.proj_coord_trans = Some(get_short()?),
+            GEOKEY_PROJ_LINEAR_UNITS => gk.proj_linear_units = Some(get_short()?),
+            GEOKEY_PROJ_STD_PARALLEL_1 => gk.std_parallel_1 = Some(get_double()?),
+            GEOKEY_PROJ_STD_PARALLEL_2 => gk.std_parallel_2 = Some(get_double()?),
+            GEOKEY_PROJ_NAT_ORIGIN_LONG => gk.nat_origin_long = Some(get_double()?),
+            GEOKEY_PROJ_NAT_ORIGIN_LAT => gk.nat_origin_lat = Some(get_double()?),
+            GEOKEY_PROJ_FALSE_EASTING => gk.false_easting = Some(get_double()?),
+            GEOKEY_PROJ_FALSE_NORTHING => gk.false_northing = Some(get_double()?),
+            GEOKEY_PROJ_FALSE_ORIGIN_LONG => gk.false_origin_long = Some(get_double()?),
+            GEOKEY_PROJ_FALSE_ORIGIN_LAT => gk.false_origin_lat = Some(get_double()?),
+            GEOKEY_PROJ_FALSE_ORIGIN_EASTING => gk.false_origin_easting = Some(get_double()?),
+            GEOKEY_PROJ_FALSE_ORIGIN_NORTHING => gk.false_origin_northing = Some(get_double()?),
+            GEOKEY_PROJ_CENTER_LONG => gk.center_long = Some(get_double()?),
+            GEOKEY_PROJ_CENTER_LAT => gk.center_lat = Some(get_double()?),
+            GEOKEY_PROJ_CENTER_EASTING => gk.center_easting = Some(get_double()?),
+            GEOKEY_PROJ_CENTER_NORTHING => gk.center_northing = Some(get_double()?),
+            GEOKEY_PROJ_SCALE_AT_NAT_ORIGIN => gk.scale_at_nat_origin = Some(get_double()?),
+            GEOKEY_PROJ_SCALE_AT_CENTER => gk.scale_at_center = Some(get_double()?),
+            GEOKEY_PROJ_AZIMUTH_ANGLE => gk.azimuth_angle = Some(get_double()?),
+            GEOKEY_PROJ_STRAIGHT_VERT_POLE_LONG => gk.straight_vert_pole_long = Some(get_double()?),
+            GEOKEY_PROJ_RECTIFIED_GRID_ANGLE => gk.rectified_grid_angle = Some(get_double()?),
+            GEOKEY_VERTICAL_CS_TYPE => gk.vertical_type = Some(get_short()?),
+            GEOKEY_VERTICAL_UNITS => gk.vertical_units = Some(get_short()?),
             _ => {}
         }
     }
-    gk
+    Ok(gk)
 }
 
 fn parse_ifd_entries(
@@ -1467,7 +1523,7 @@ fn full_res_transform(
     georef: RawIfdGeoref,
 ) -> Result<Option<PixelTransform>, TiffError> {
     if let Some(rk) = georef.raw_geo_keys {
-        let geo_keys = parse_geo_keys(&rk, &georef.double_params, georef.ascii_params.as_deref());
+        let geo_keys = parse_geo_keys(&rk, &georef.double_params, georef.ascii_params.as_deref())?;
         let citation_bytes = geo_keys
             .gt_citation
             .as_ref()
