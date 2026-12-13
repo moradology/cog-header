@@ -258,13 +258,12 @@ fn issue_40_retained_gdal_nodata_charged_to_max_metadata_bytes() {
 }
 
 #[test]
-#[ignore = "tracks #41: XML comments/CDATA inside <Item> bodies corrupt extraction, and invalid sample attributes broadcast descriptions"]
 fn issue_41_gdal_meta_comments_cdata_and_invalid_sample_attr() {
     let xml = concat!(
         "<GDALMetadata>",
-        "<Item name=\"DESCRIPTION\" sample=\"0\">A<!-- </Item> -->B</Item>",
+        "<Item name=\"DESCRIPTION\" sample=\"0\" role=\"description\">A<!-- </Item> -->B</Item>",
         "<Item name=\"SCALE\" sample=\"0\" role=\"scale\"><![CDATA[0.25]]></Item>",
-        "<Item name=\"DESCRIPTION\" sample=\"invalid\">ShouldNotBroadcast</Item>",
+        "<Item name=\"DESCRIPTION\" sample=\"invalid\" role=\"description\">ShouldNotBroadcast</Item>",
         "</GDALMetadata>"
     );
     let ifd = IfdBuilder::base_tiled_4x4(2).ascii(42112, xml);
