@@ -182,7 +182,6 @@ fn build_tiff(
 }
 
 #[test]
-#[ignore = "tracks #37: internal mask IFDs lose LERC Deflate/Zstd compression and skip width/height/SamplesPerPixel validation"]
 fn issue_37_mask_ifd_lerc_additional_compression_and_validation() {
     let main = IfdBuilder::base_tiled_4x4(1);
     let mask_lerc_zstd = IfdBuilder::base_tiled_4x4(1)
@@ -210,7 +209,6 @@ fn issue_37_mask_ifd_lerc_additional_compression_and_validation() {
 }
 
 #[test]
-#[ignore = "tracks #38: TAG_LERC_PARAMETERS swallows TiffError::LimitExceeded as plain Compression::Lerc"]
 fn issue_38_lerc_parameters_propagates_limit_exceeded() {
     // LercParameters = [4, 2] as LONG[2]: 8 wire bytes, 16 decoded u64 bytes.
     let ifd = IfdBuilder::base_tiled_4x4(1)
@@ -229,7 +227,6 @@ fn issue_38_lerc_parameters_propagates_limit_exceeded() {
 }
 
 #[test]
-#[ignore = "tracks #39: TAG_YCBCR_SUBSAMPLING aborts parsing on non-SHORT field types even for non-YCbCr IFDs"]
 fn issue_39_ycbcr_subsampling_non_short_ignored_for_non_ycbcr_ifd() {
     // Non-YCbCr (MinIsBlack) IFD carrying YCbCrSubSampling (530) with LONG[2] instead of SHORT[2].
     let ifd = IfdBuilder::base_tiled_4x4(1).longs(530, &[2, 2]);
@@ -238,11 +235,10 @@ fn issue_39_ycbcr_subsampling_non_short_ignored_for_non_ycbcr_ifd() {
 }
 
 #[test]
-#[ignore = "tracks #40: retained GDAL_NODATA string is omitted from max_metadata_bytes accounting"]
 fn issue_40_retained_gdal_nodata_charged_to_max_metadata_bytes() {
     // 4 bands charge 4 * size_of::<OwnedBand>() to retained metadata, while decoded tags stay small.
     // A 200-byte GDAL_NODATA fits in decoded-tag budget but must push retained metadata over limit.
-    let nodata_str = format!("-9999{}", " ".repeat(195));
+    let nodata_str = format!("-9999.{}", "0".repeat(194));
     let ifd = IfdBuilder::base_tiled_4x4(4).ascii(42113, &nodata_str);
     let bytes = build_tiff(&[ifd], &[None], &[]);
 
