@@ -1170,11 +1170,21 @@ fn decode_tag<'a>(
             state.charge_tag(entry.count, 2)?;
             let vals = entry.read_typed_vec::<u16>(r, max_tag_bytes)?;
             let n = vals.len() / 3;
+            // Match GDAL: when all entries fit in 0..=255, treat the ColorMap as an unscaled
+            // 8-bit palette rather than shifting every channel to 0 via `>> 8`.
+            let unscaled_8bit = vals.iter().all(|&v| v <= 255);
+            let scale = |v: u16| {
+                if unscaled_8bit {
+                    v as u8
+                } else {
+                    (v >> 8) as u8
+                }
+            };
             let mut lut = Vec::with_capacity(n);
             for i in 0..n {
-                let r_c = (vals[i] >> 8) as u8;
-                let g_c = (vals[n + i] >> 8) as u8;
-                let b_c = (vals[2 * n + i] >> 8) as u8;
+                let r_c = scale(vals[i]);
+                let g_c = scale(vals[n + i]);
+                let b_c = scale(vals[2 * n + i]);
                 lut.push([r_c, g_c, b_c, 255]);
             }
             if !lut.is_empty() {

@@ -432,7 +432,6 @@ fn issue_48_sample_type_row_bytes_intermediate_overflow() {
 }
 
 #[test]
-#[ignore = "tracks #55: TAG_COLOR_MAP 16-bit to 8-bit conversion (vals[i] >> 8) disagrees with GDAL (turns 0..255 palettes black)"]
 fn issue_55_color_map_unscaled_8bit_palette_matches_gdal() {
     // 8-bit palette TIFF whose ColorMap (tag 320, 3*256 SHORTs) uses unscaled 0..=255 values.
     let mut cmap = vec![0u16; 768];
