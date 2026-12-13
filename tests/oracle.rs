@@ -151,31 +151,59 @@ fn actual_grids(bytes: &[u8]) -> Fields {
     o
 }
 
-/// Equal as strings, or as space-separated floats within a relative `1e-9`.
+fn same_float(x: f64, y: f64) -> bool {
+    if x.is_nan() && y.is_nan() {
+        return true;
+    }
+    if x == y {
+        return true;
+    }
+    x.is_finite() && y.is_finite() && (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0)
+}
+
+/// Equal as strings, or as space-separated numeric tokens where integer tokens must match
+/// exactly and floating-point tokens must match within a relative `1e-9` for finite values
+/// (with `NaN == NaN` and `±inf` matching only identically signed infinity).
 fn same(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
     let (ta, tb): (Vec<_>, Vec<_>) = (a.split(' ').collect(), b.split(' ').collect());
     ta.len() == tb.len()
-        && ta
-            .iter()
-            .zip(&tb)
-            .all(|(x, y)| match (x.parse::<f64>(), y.parse::<f64>()) {
-                (Ok(x), Ok(y)) => {
-                    (x.is_nan() && y.is_nan())
-                        || x == y
-                        || (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0)
-                }
+        && ta.iter().zip(&tb).all(|(x, y)| {
+            if x == y {
+                return true;
+            }
+            if let (Ok(ix), Ok(iy)) = (x.parse::<i128>(), y.parse::<i128>()) {
+                return ix == iy;
+            }
+            match (x.parse::<f64>(), y.parse::<f64>()) {
+                (Ok(fx), Ok(fy)) => same_float(fx, fy),
                 _ => false,
-            })
+            }
+        })
+}
+
+fn is_float_field(key: &str) -> bool {
+    key == "nodata"
+        || key.ends_with(".scale")
+        || key.ends_with(".offset")
+        || key.ends_with(".transform")
+}
+
+fn same_field(key: &str, want: &str, got: &str) -> bool {
+    if is_float_field(key) {
+        same(want, got)
+    } else {
+        want == got
+    }
 }
 
 fn compare(name: &str, expect: &Fields, actual: &Fields, partial: bool) -> String {
     let mut report = String::new();
     for (k, want) in expect {
         match actual.get(k) {
-            Some(got) if same(want, got) => {}
+            Some(got) if same_field(k, want, got) => {}
             Some(got) => {
                 let _ = writeln!(report, "  {name}: {k}: oracle={want:?} cog-header={got:?}");
             }
@@ -248,7 +276,6 @@ fn differential_oracle() {
 }
 
 #[test]
-#[ignore = "tracks #42: tests/oracle.rs same() accepts off-by-1+ integer byte offsets and compares inf == finite as true"]
 fn issue_42_oracle_same_rejects_off_by_one_offsets_and_inf_vs_finite() {
     assert!(
         !same("1000000000 4096", "1000000001 4096"),
@@ -262,4 +289,44 @@ fn issue_42_oracle_same_rejects_off_by_one_offsets_and_inf_vs_finite() {
         !same("inf", "-inf"),
         "same() must not compare inf == -inf as true"
     );
+}
+
+#[test]
+fn oracle_comparator_type_aware_edge_cases() {
+    // Exact integer comparison even above 2^53 (BigTIFF offsets).
+    assert!(same("9007199254740993 4096", "9007199254740993 4096"));
+    assert!(!same("9007199254740992 4096", "9007199254740993 4096"));
+    assert!(!same("18446744073709551614 1", "18446744073709551615 1"));
+
+    // Special float values.
+    assert!(same("nan", "NaN"));
+    assert!(!same("nan", "0.0"));
+    assert!(!same("nan", "inf"));
+    assert!(same("inf", "inf"));
+    assert!(same("-inf", "-inf"));
+    assert!(!same("-inf", "123.0"));
+
+    // Finite float tolerance preserved.
+    assert!(same("500000.0 0.5", "500000.0000001 0.5"));
+    assert!(!same("500000.0 0.5", "500001.0 0.5"));
+
+    // Field-aware comparison rejects float-formatted or approximate values on non-float fields.
+    assert!(!same_field(
+        "level.0.tile.0.0.0",
+        "1000000000 4096",
+        "1000000001 4096"
+    ));
+    assert!(!same_field(
+        "level.0.tile.0.0.0",
+        "1000000000 4096",
+        "1000000000.0 4096"
+    ));
+    assert!(!same_field("band.0.description", "1.0", "1.0000000001"));
+    assert!(same_field("nodata", "nan", "NaN"));
+    assert!(same_field(
+        "level.0.transform",
+        "500000.0 0.5",
+        "500000.0000001 0.5"
+    ));
+    assert!(!same_field("band.0.scale", "inf", "123.0"));
 }
