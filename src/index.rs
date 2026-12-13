@@ -325,15 +325,16 @@ impl CogIndex {
     }
 
     /// Canonical EPSG code from [`Self::geo_keys`], or `None` when the CRS is user-defined
-    /// (`32767`), unspecified (`0` or absent), or a custom projection.
+    /// (`32767`), reserved (`1..=1023`), private-use (`32768..=65535`), unspecified (`0` or
+    /// absent), or a custom projection.
     ///
-    /// A user-defined projected CRS returns `None` rather than its base `geographic_type`, and a
+    /// A non-standard projected CRS returns `None` rather than its base `geographic_type`, and a
     /// projected model without `projected_cs_type` does not fall back to it either.
     pub fn epsg(&self) -> Option<u16> {
-        const USER_DEFINED: u16 = 32767;
+        let is_standard_epsg = |code: u16| (1024..=32766).contains(&code);
         let gk = &self.geo_keys;
         if let Some(pcs) = gk.projected_cs_type {
-            return (pcs != 0 && pcs != USER_DEFINED).then_some(pcs);
+            return is_standard_epsg(pcs).then_some(pcs);
         }
         if gk.model_type == Some(1) {
             return None;
@@ -341,8 +342,7 @@ impl CogIndex {
         if gk.geographic_type == Some(4326) && gk.vertical_type == Some(4979) {
             return Some(4979);
         }
-        gk.geographic_type
-            .filter(|&gcs| gcs != 0 && gcs != USER_DEFINED)
+        gk.geographic_type.filter(|&gcs| is_standard_epsg(gcs))
     }
 
     /// `GDAL_NODATA` of the full-resolution image. `None` means no tag (NaN samples are still

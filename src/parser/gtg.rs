@@ -84,8 +84,8 @@ impl From<Grid> for CogIndex {
 }
 
 /// Parse every grid IFD of a contiguous TIFF prefix: the top-level chain in file order, each
-/// followed by its `SubIFDs` subtree (depth first). Reduced-resolution (`NewSubfileType & 1`)
-/// and mask (`& 4`) IFDs are skipped.
+/// followed by its `SubIFDs` subtree (depth first, including any `next_ifd` chains inside
+/// `SubIFDs`). Reduced-resolution (`NewSubfileType & 1`) and mask (`& 4`) IFDs are skipped.
 ///
 /// `limits` covers the *whole* traversal: `max_ifds` bounds visited plus pending IFDs (so a
 /// `SubIFDs` tag claiming millions of children is rejected before any child offset is
@@ -143,9 +143,9 @@ pub fn parse_grids(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<Grid>, Tiff
     // One budget for the whole traversal: carried from grid to grid.
     let mut parsed_tag_bytes = 0usize;
     let mut total_meta_bytes = 0usize;
-    // (ifd offset, parent, follow the next-IFD chain)
-    let mut stack: Vec<(u64, Option<usize>, bool)> = vec![(header.first_ifd, None, true)];
-    while let Some((offset, parent, chain)) = stack.pop() {
+    // (ifd offset, parent)
+    let mut stack: Vec<(u64, Option<usize>)> = vec![(header.first_ifd, None)];
+    while let Some((offset, parent)) = stack.pop() {
         if offset == 0 {
             continue;
         }
@@ -163,9 +163,9 @@ pub fn parse_grids(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<Grid>, Tiff
         let (entries, next) =
             parse_ifd_entries(&reader, offset, is_bigtiff, limits.max_ifd_entries)
                 .map_err(|f| f.at(None, offset).into_error())?;
-        // Chained siblings come after this grid's subtree.
-        if chain && next != 0 {
-            stack.push((next, parent, true));
+        // Chained siblings (both top-level and within SubIFDs) come after this grid's subtree.
+        if next != 0 {
+            stack.push((next, parent));
         }
         let mut state = CogParseState::with_budget(limits, parsed_tag_bytes, total_meta_bytes);
         let sub_ifds: Vec<u64> = match entries.iter().find(|e| e.tag == TAG_SUB_IFDS) {
@@ -213,7 +213,7 @@ pub fn parse_grids(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<Grid>, Tiff
             parent,
         });
         for &sub in sub_ifds.iter().rev().filter(|&&s| s != 0) {
-            stack.push((sub, Some(me), false));
+            stack.push((sub, Some(me)));
         }
     }
     if out.is_empty() {

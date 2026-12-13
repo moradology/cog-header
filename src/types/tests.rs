@@ -80,6 +80,35 @@ fn cog_index_epsg_standard_and_user_defined() {
         g.vertical_type = Some(4979);
     });
     assert_eq!(ellipsoidal.epsg(), Some(4979));
+
+    // GeoTIFF 1.1 code-range boundaries: 1..=1023 reserved, 1024..=32766 EPSG,
+    // 32767 user-defined, 32768..=65535 private-use.
+    for rejected in [0u16, 1, 1023, 32767, 32768, 65535] {
+        assert_eq!(
+            index_with_geo_keys(|g| {
+                g.projected_cs_type = Some(rejected);
+                g.geographic_type = Some(4326);
+            })
+            .epsg(),
+            None,
+            "projected_cs_type={rejected} must not return an EPSG code or fall back"
+        );
+        assert_eq!(
+            index_with_geo_keys(|g| g.geographic_type = Some(rejected)).epsg(),
+            None,
+            "geographic_type={rejected} must not return an EPSG code"
+        );
+    }
+    for accepted in [1024u16, 32766] {
+        assert_eq!(
+            index_with_geo_keys(|g| g.projected_cs_type = Some(accepted)).epsg(),
+            Some(accepted)
+        );
+        assert_eq!(
+            index_with_geo_keys(|g| g.geographic_type = Some(accepted)).epsg(),
+            Some(accepted)
+        );
+    }
 }
 
 #[test]
@@ -432,4 +461,25 @@ fn standard_conversions_defaults_and_display_impls() {
     assert_eq!(TiffVariant::Big.to_string(), "big");
     assert_eq!(Chunking::Tiles.to_string(), "tiles");
     assert_eq!(Chunking::Strips { rows_per_strip: 8 }.to_string(), "strips");
+}
+
+#[test]
+fn sample_type_row_bytes_handles_sub_byte_and_packed_boundaries() {
+    assert_eq!(SampleType::Uint1.row_bytes(usize::MAX, 8), Some(usize::MAX));
+    assert_eq!(SampleType::Uint1.row_bytes(usize::MAX, 9), None);
+
+    assert_eq!(SampleType::Uint4.row_bytes(usize::MAX, 2), Some(usize::MAX));
+    assert_eq!(SampleType::Uint4.row_bytes(usize::MAX, 3), None);
+
+    let max_u12_samples = (usize::MAX / 3) * 2;
+    assert_eq!(
+        SampleType::Uint12.row_bytes(max_u12_samples, 1),
+        Some(usize::try_from((max_u12_samples as u128 * 3).div_ceil(2)).unwrap())
+    );
+    assert_eq!(SampleType::Uint12.row_bytes(usize::MAX, 1), None);
+
+    assert_eq!(SampleType::Uint8.row_bytes(usize::MAX, 1), Some(usize::MAX));
+    assert_eq!(SampleType::Uint8.row_bytes(usize::MAX, 2), None);
+    assert_eq!(SampleType::Uint16.row_bytes(usize::MAX, 1), None);
+    assert_eq!(SampleType::Uint12.row_bytes(0, usize::MAX), Some(0));
 }

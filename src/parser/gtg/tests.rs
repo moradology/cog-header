@@ -235,3 +235,82 @@ fn per_band_vectors_are_charged_to_the_budget() {
     let err = parse_grid_ifds_with_limits(&bytes, ParseLimits::new(4, 40_000)).unwrap_err();
     assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
 }
+
+/// Build a Classic LE TIFF with `n` minimal 2x2 IFDs where `next_links[i]` is the `next_ifd`
+/// target of IFD `i` and `sub_ifd_links[i]` is an optional single `SubIFDs` child of IFD `i`.
+fn graph_tiff(next_links: &[Option<usize>], sub_ifd_links: &[Option<usize>]) -> Vec<u8> {
+    assert_eq!(next_links.len(), sub_ifd_links.len());
+    let strip_at = 8u32;
+    let first_ifd = strip_at + 4;
+    let base: [(u16, u16, u32, u32); 8] = [
+        (256, 3, 1, 2),
+        (257, 3, 1, 2),
+        (258, 3, 1, 8),
+        (259, 3, 1, 1),
+        (262, 3, 1, 1),
+        (273, 4, 1, strip_at),
+        (278, 3, 1, 2),
+        (279, 4, 1, 4),
+    ];
+    let mut offsets = Vec::with_capacity(next_links.len());
+    let mut cursor = first_ifd;
+    for sub in sub_ifd_links {
+        offsets.push(cursor);
+        let n_entries = base.len() as u32 + u32::from(sub.is_some());
+        cursor += 2 + 12 * n_entries + 4;
+    }
+
+    let mut b = b"II*\0".to_vec();
+    b.extend_from_slice(&first_ifd.to_le_bytes());
+    b.extend_from_slice(&[0u8; 4]);
+    for (i, (&next, &sub)) in next_links.iter().zip(sub_ifd_links.iter()).enumerate() {
+        assert_eq!(b.len() as u32, offsets[i]);
+        let mut entries = base.to_vec();
+        if let Some(child) = sub {
+            entries.push((330, 4, 1, offsets[child]));
+        }
+        b.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, count, val) in entries {
+            b.extend_from_slice(&tag.to_le_bytes());
+            b.extend_from_slice(&ty.to_le_bytes());
+            b.extend_from_slice(&count.to_le_bytes());
+            b.extend_from_slice(&val.to_le_bytes());
+        }
+        let next_off = next.map_or(0, |n| offsets[n]);
+        b.extend_from_slice(&next_off.to_le_bytes());
+    }
+    b
+}
+
+#[test]
+fn sub_ifd_chain_cycles_and_max_ifds_are_bounded() {
+    // Cycle inside SubIFD next_ifd chain: root -> SubIFDs[1], 1.next -> 2, 2.next -> 1.
+    let cyclic = graph_tiff(&[None, Some(2), Some(1)], &[Some(1), None, None]);
+    let err = parse_grid_ifds(&cyclic).unwrap_err();
+    assert!(
+        matches!(err, TiffError::Corrupt { what, .. } if what.contains("cyclic")),
+        "expected cyclic IFD error, got {err:?}"
+    );
+
+    // Cycle back to root from SubIFD next_ifd chain: root -> SubIFDs[1], 1.next -> 0.
+    let back_to_root = graph_tiff(&[None, Some(0)], &[Some(1), None]);
+    let err = parse_grid_ifds(&back_to_root).unwrap_err();
+    assert!(
+        matches!(err, TiffError::Corrupt { what, .. } if what.contains("cyclic")),
+        "expected cyclic IFD error, got {err:?}"
+    );
+
+    // Acyclic SubIFD chain of 4 IFDs (root -> sub1 -> sub2 -> sub3) bounded by max_ifds = 3.
+    let chain4 = graph_tiff(
+        &[None, Some(2), Some(3), None],
+        &[Some(1), None, None, None],
+    );
+    let grids = parse_grid_ifds_with_limits(&chain4, ParseLimits::new(4, 1 << 20)).unwrap();
+    assert_eq!(grids.len(), 4);
+    assert_eq!(grids[1].parent(), Some(0));
+    assert_eq!(grids[2].parent(), Some(0));
+    assert_eq!(grids[3].parent(), Some(0));
+
+    let err = parse_grid_ifds_with_limits(&chain4, ParseLimits::new(3, 1 << 20)).unwrap_err();
+    assert!(is_limit(&err, "max_ifds"), "got {err:?}");
+}

@@ -286,7 +286,6 @@ fn issue_41_gdal_meta_comments_cdata_and_invalid_sample_attr() {
 }
 
 #[test]
-#[ignore = "tracks #43: parse_grids ignores next_ifd chains inside SubIFDs"]
 fn issue_43_parse_grids_follows_next_ifd_chains_inside_subifds() {
     let root = IfdBuilder::base_tiled_4x4(1);
     let sub_a = IfdBuilder::base_tiled_4x4(1);
@@ -305,7 +304,6 @@ fn issue_43_parse_grids_follows_next_ifd_chains_inside_subifds() {
 }
 
 #[test]
-#[ignore = "tracks #45: CogIndex::epsg() exposes reserved (1..=1023) and private-use (32768..=65535) GeoKey IDs as EPSG codes"]
 fn issue_45_epsg_rejects_reserved_and_private_use_geokey_codes() {
     // GeoKeyDirectory: version=1, rev=1.0, num_keys=1, ProjectedCSTypeGeoKey (3072) = 40000 (private-use).
     let ifd_private = IfdBuilder::base_tiled_4x4(1).shorts(34735, &[1, 1, 0, 1, 3072, 0, 1, 40000]);
@@ -327,7 +325,6 @@ fn issue_45_epsg_rejects_reserved_and_private_use_geokey_codes() {
 }
 
 #[test]
-#[ignore = "tracks #46: parser accepts malformed ModelPixelScale, ModelTiepoint, and ModelTransformation tag cardinalities"]
 fn issue_46_geotiff_transform_tag_cardinality_validation() {
     // ModelPixelScale (33550) requires count == 3; count == 2 must be rejected.
     let bad_scale = IfdBuilder::base_tiled_4x4(1)
@@ -360,7 +357,6 @@ fn issue_46_geotiff_transform_tag_cardinality_validation() {
 }
 
 #[test]
-#[ignore = "tracks #47: missing ERR_BIAS / ERR_RAND in .RPB and GDAL RPC text default to 0.0 instead of -1.0 (unknown)"]
 fn issue_47_missing_rpc_err_bias_and_err_rand_default_to_minus_one() {
     let rpb = r#"
 SpecId = "RPC00B";
@@ -418,7 +414,6 @@ END_GROUP = IMAGE
 }
 
 #[test]
-#[ignore = "tracks #48: SampleType::row_bytes overflows intermediate multiplication for representable Uint12/Uint1/Uint4 scanlines"]
 fn issue_48_sample_type_row_bytes_intermediate_overflow() {
     let width = (usize::MAX / 3) + 1;
     let expected_u12 = usize::try_from((width as u128 * 3).div_ceil(2)).unwrap();
@@ -437,7 +432,6 @@ fn issue_48_sample_type_row_bytes_intermediate_overflow() {
 }
 
 #[test]
-#[ignore = "tracks #55: TAG_COLOR_MAP 16-bit to 8-bit conversion (vals[i] >> 8) disagrees with GDAL (turns 0..255 palettes black)"]
 fn issue_55_color_map_unscaled_8bit_palette_matches_gdal() {
     // 8-bit palette TIFF whose ColorMap (tag 320, 3*256 SHORTs) uses unscaled 0..=255 values.
     let mut cmap = vec![0u16; 768];
