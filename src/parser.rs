@@ -1271,14 +1271,30 @@ fn decode_tag<'a>(
             }
         }
         TAG_MODEL_PIXEL_SCALE if is_first_image_ifd => {
+            if entry.count != 3 {
+                return Err(
+                    TiffError::corrupt("ModelPixelScale must have exactly 3 values").into(),
+                );
+            }
             state.charge_tag(entry.count, 8)?;
             raw.georef.pixel_scale = Some(entry.read_typed_vec::<f64>(r, max_tag_bytes)?);
         }
         TAG_MODEL_TIEPOINT if is_first_image_ifd => {
+            if entry.count == 0 || !entry.count.is_multiple_of(6) {
+                return Err(TiffError::corrupt(
+                    "ModelTiepoint count must be a non-zero multiple of 6",
+                )
+                .into());
+            }
             state.charge_tag(entry.count, 8)?;
             raw.georef.tiepoint = Some(entry.read_typed_vec::<f64>(r, max_tag_bytes)?);
         }
         TAG_MODEL_TRANSFORMATION if is_first_image_ifd => {
+            if entry.count != 16 {
+                return Err(
+                    TiffError::corrupt("ModelTransformation must have exactly 16 values").into(),
+                );
+            }
             state.charge_tag(entry.count, 8)?;
             raw.georef.model_transform = Some(entry.read_typed_vec::<f64>(r, max_tag_bytes)?);
         }
@@ -1607,9 +1623,9 @@ fn full_res_transform(
     let tp_opt = (!state.tiepoints.is_empty()).then_some(state.tiepoints.as_slice());
     let pixel_is_point = state.geo_keys.raster_type == Some(2);
     let affine = if let Some(m) = georef.model_transform {
-        if m.len() < 16 {
+        if m.len() != 16 {
             return Err(TiffError::Corrupt {
-                what: "ModelTransformation has fewer than 16 values",
+                what: "ModelTransformation must have exactly 16 values",
                 tag: Some(TAG_MODEL_TRANSFORMATION),
                 ifd_offset: None,
             });

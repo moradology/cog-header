@@ -94,8 +94,8 @@ pub fn parse_rpc_tag_50844(vals: &[f64], pixel_is_area: bool) -> Result<Rpc, Tif
 
 #[derive(Default)]
 struct RpcBuilder {
-    err_bias: f64,
-    err_rand: f64,
+    err_bias: Option<f64>,
+    err_rand: Option<f64>,
     line_off: Option<f64>,
     samp_off: Option<f64>,
     lat_off: Option<f64>,
@@ -142,12 +142,12 @@ impl RpcBuilder {
         match upper {
             b"ERR_BIAS" | b"ERRBIAS" => {
                 if let Some(v) = parse_scalar(raw_val) {
-                    self.err_bias = v;
+                    self.err_bias = Some(v);
                 }
             }
             b"ERR_RAND" | b"ERRRAND" => {
                 if let Some(v) = parse_scalar(raw_val) {
-                    self.err_rand = v;
+                    self.err_rand = Some(v);
                 }
             }
             b"LINE_OFF" | b"LINEOFFSET" => self.line_off = parse_scalar(raw_val),
@@ -193,8 +193,8 @@ impl RpcBuilder {
             }
         }
         Rpc::new(RpcCoeffs {
-            err_bias: self.err_bias,
-            err_rand: self.err_rand,
+            err_bias: self.err_bias.unwrap_or(-1.0),
+            err_rand: self.err_rand.unwrap_or(-1.0),
             line_off: self
                 .line_off
                 .ok_or(TiffError::invalid_rpc("missing or invalid LINE_OFF"))?,

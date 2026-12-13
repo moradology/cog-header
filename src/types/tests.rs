@@ -80,6 +80,35 @@ fn cog_index_epsg_standard_and_user_defined() {
         g.vertical_type = Some(4979);
     });
     assert_eq!(ellipsoidal.epsg(), Some(4979));
+
+    // GeoTIFF 1.1 code-range boundaries: 1..=1023 reserved, 1024..=32766 EPSG,
+    // 32767 user-defined, 32768..=65535 private-use.
+    for rejected in [0u16, 1, 1023, 32767, 32768, 65535] {
+        assert_eq!(
+            index_with_geo_keys(|g| {
+                g.projected_cs_type = Some(rejected);
+                g.geographic_type = Some(4326);
+            })
+            .epsg(),
+            None,
+            "projected_cs_type={rejected} must not return an EPSG code or fall back"
+        );
+        assert_eq!(
+            index_with_geo_keys(|g| g.geographic_type = Some(rejected)).epsg(),
+            None,
+            "geographic_type={rejected} must not return an EPSG code"
+        );
+    }
+    for accepted in [1024u16, 32766] {
+        assert_eq!(
+            index_with_geo_keys(|g| g.projected_cs_type = Some(accepted)).epsg(),
+            Some(accepted)
+        );
+        assert_eq!(
+            index_with_geo_keys(|g| g.geographic_type = Some(accepted)).epsg(),
+            Some(accepted)
+        );
+    }
 }
 
 #[test]
