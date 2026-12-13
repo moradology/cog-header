@@ -1419,17 +1419,20 @@ fn resolve_sample_type(
     bits_per_sample: Option<&[u16]>,
     sample_format: Option<&[u16]>,
 ) -> Result<SampleType, TiffError> {
-    let uniform = |slice: Option<&[u16]>, default: u16| match slice {
+    let uniform = |slice: Option<&[u16]>, default: u16, empty_value: u16| match slice {
         Some(v) if !v.is_empty() => {
             if v.iter().any(|&x| x != v[0]) {
                 return Err(TiffError::from(Unsupported::HeterogeneousBands));
             }
             Ok(v[0])
         }
-        _ => Ok(default),
+        Some(_) => Ok(empty_value),
+        None => Ok(default),
     };
-    let bps = uniform(bits_per_sample, 0)?;
-    let fmt = uniform(sample_format, 1)?;
+    // TIFF 6.0 (p. 29): BitsPerSample defaults to 1 and SampleFormat defaults to 1 when omitted.
+    // Explicitly present empty tags (`Some(&[])`) are rejected as unsupported format/bit-depth 0.
+    let bps = uniform(bits_per_sample, 1, 0)?;
+    let fmt = uniform(sample_format, 1, 0)?;
     match (fmt, bps) {
         (1, 1) => Ok(SampleType::Uint1),
         (1, 4) => Ok(SampleType::Uint4),

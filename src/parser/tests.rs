@@ -2165,3 +2165,126 @@ fn bigtiff_out_of_range_lerc_parameter_does_not_wrap_into_codec() {
         Compression::Lerc
     );
 }
+
+#[test]
+fn omitted_bits_per_sample_defaults_to_uint1_for_classic_and_bigtiff() {
+    // Classic TIFF builder: `bps` = None (omitted), Some(Some(1)) (explicit 1), Some(None) (count=0).
+    let build_classic = |bps: Option<Option<u16>>| {
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 8),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 8),
+        ];
+        if let Some(opt_val) = bps {
+            match opt_val {
+                Some(v) => entries.push((TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, u32::from(v))),
+                None => entries.push((TAG_BITS_PER_SAMPLE, TYPE_SHORT, 0, 0)),
+            }
+        }
+        entries.extend_from_slice(&[
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
+            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, 0), // patched below
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
+            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 8),
+            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 8),
+        ]);
+        let data_offset = 8 + 2 + (entries.len() as u32) * 12 + 4;
+        for e in &mut entries {
+            if e.0 == TAG_STRIP_OFFSETS {
+                e.3 = data_offset;
+            }
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, typ, count, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(buf.len() as u32, data_offset);
+        buf.extend_from_slice(&[0u8; 8]);
+        buf
+    };
+
+    let build_bigtiff = |bps: Option<Option<u16>>| {
+        let mut entries: Vec<(u16, u16, u64, u64)> = vec![
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 8),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 8),
+        ];
+        if let Some(opt_val) = bps {
+            match opt_val {
+                Some(v) => entries.push((TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, u64::from(v))),
+                None => entries.push((TAG_BITS_PER_SAMPLE, TYPE_SHORT, 0, 0)),
+            }
+        }
+        entries.extend_from_slice(&[
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
+            (TAG_STRIP_OFFSETS, TYPE_LONG8, 1, 0), // patched below
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
+            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 8),
+            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG8, 1, 8),
+        ]);
+        let data_offset = 16 + 8 + (entries.len() as u64) * 20 + 8;
+        for e in &mut entries {
+            if e.0 == TAG_STRIP_OFFSETS {
+                e.3 = data_offset;
+            }
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&43u16.to_le_bytes());
+        buf.extend_from_slice(&8u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&16u64.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        for (tag, typ, count, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        assert_eq!(buf.len() as u64, data_offset);
+        buf.extend_from_slice(&[0u8; 8]);
+        buf
+    };
+
+    let classic_omitted = parse_cog(&build_classic(None)).unwrap();
+    let classic_explicit = parse_cog(&build_classic(Some(Some(1)))).unwrap();
+    assert_eq!(
+        classic_omitted.full_res().layout().sample_type(),
+        SampleType::Uint1
+    );
+    assert_eq!(
+        classic_omitted.full_res().layout(),
+        classic_explicit.full_res().layout()
+    );
+
+    let big_omitted = parse_cog(&build_bigtiff(None)).unwrap();
+    let big_explicit = parse_cog(&build_bigtiff(Some(Some(1)))).unwrap();
+    assert_eq!(
+        big_omitted.full_res().layout().sample_type(),
+        SampleType::Uint1
+    );
+    assert_eq!(
+        big_omitted.full_res().layout(),
+        big_explicit.full_res().layout()
+    );
+
+    // Explicitly empty BitsPerSample tag (count=0) must still be rejected.
+    for empty_bytes in [build_classic(Some(None)), build_bigtiff(Some(None))] {
+        assert!(matches!(
+            parse_cog(&empty_bytes),
+            Err(TiffError::Unsupported(Unsupported::SampleFormat {
+                format: 1,
+                bits: 0,
+            }))
+        ));
+    }
+}
