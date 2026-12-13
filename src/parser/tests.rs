@@ -318,7 +318,7 @@ fn parse_geo_keys_extracts_omerc_double_params() {
         2, // rectified_grid_angle
     ];
     let doubles = [0.99984, 323.025_796_466_666_66, 323.130_102_361_111_1];
-    let gk = parse_geo_keys(&raw_keys, &doubles, None);
+    let gk = parse_geo_keys(&raw_keys, &doubles, None).unwrap();
     assert_eq!(gk.proj_coord_trans, Some(3));
     assert_eq!(gk.scale_at_center, Some(0.99984));
     assert_eq!(gk.azimuth_angle, Some(323.025_796_466_666_66));
@@ -389,7 +389,7 @@ fn parse_geo_keys_extracts_gdal_esri_54009_pe_string() {
         9001,
     ];
     let doubles = [298.257_223_563, 6_378_137.0, 0.0];
-    let gk = parse_geo_keys(&raw_keys, &doubles, Some(ascii.as_bytes()));
+    let gk = parse_geo_keys(&raw_keys, &doubles, Some(ascii.as_bytes())).unwrap();
     assert_eq!(gk.model_type, Some(32767));
     assert_eq!(gk.gt_citation.as_deref(), Some("World_Mollweide"));
     assert_eq!(gk.projected_cs_type, None);
@@ -442,7 +442,7 @@ fn parse_geo_keys_extracts_gdal_geostationary_goes_and_meteosat_pe_strings() {
             1,
             9001,
         ];
-        let gk = parse_geo_keys(&raw_keys, &[], Some(ascii.as_bytes()));
+        let gk = parse_geo_keys(&raw_keys, &[], Some(ascii.as_bytes())).unwrap();
         assert_eq!(gk.model_type, Some(32767), "{label}");
         assert_eq!(gk.projected_cs_type, None, "{label}");
         assert_eq!(gk.proj_coord_trans, None, "{label}");
@@ -611,7 +611,7 @@ fn parse_cog_reads_gdal_esri_54009_geo_ascii_params_tag() {
         nul_ascii.len() as u16,
         0,
     ];
-    let gk_nul = parse_geo_keys(&nul_keys, &[], Some(nul_ascii));
+    let gk_nul = parse_geo_keys(&nul_keys, &[], Some(nul_ascii)).unwrap();
     assert_eq!(gk_nul.pcs_citation.as_deref(), Some("World"));
 
     // Non-ASCII field type (TYPE_BYTE) on GeoAsciiParamsTag (34737) must be rejected.
@@ -2287,4 +2287,153 @@ fn omitted_bits_per_sample_defaults_to_uint1_for_classic_and_bigtiff() {
             }))
         ));
     }
+}
+
+#[test]
+fn parse_geo_keys_validates_directory_length_and_scalar_counts() {
+    // Empty or short header must be rejected rather than returning default GeoKeys.
+    for short in [&[][..], &[1, 1, 0][..]] {
+        assert!(matches!(
+            parse_geo_keys(short, &[], None),
+            Err(TiffError::Corrupt {
+                tag: Some(TAG_GEO_KEY_DIRECTORY),
+                ..
+            })
+        ));
+    }
+
+    // Valid empty directory (num_keys == 0).
+    assert_eq!(
+        parse_geo_keys(&[1, 1, 0, 0], &[], None).unwrap(),
+        GeoKeys::default()
+    );
+
+    // Truncated directory declaring 2 keys with only 1 present must fail instead of returning
+    // partially populated GeoKeys.
+    let truncated: [u16; 8] = [1, 1, 0, 2, GEOKEY_GT_RASTER_TYPE, 0, 1, 2];
+    assert!(matches!(
+        parse_geo_keys(&truncated, &[], None),
+        Err(TiffError::Corrupt {
+            tag: Some(TAG_GEO_KEY_DIRECTORY),
+            ..
+        })
+    ));
+
+    // Inline SHORT keys require tiff_tag_loc == 0 and count == 1.
+    for bad_short in [
+        [1, 1, 0, 1, GEOKEY_GT_RASTER_TYPE, 0, 0, 2],
+        [1, 1, 0, 1, GEOKEY_GT_RASTER_TYPE, 0, 2, 2],
+        [
+            1,
+            1,
+            0,
+            1,
+            GEOKEY_PROJECTED_CS_TYPE,
+            TAG_GEO_DOUBLE_PARAMS,
+            1,
+            0,
+        ],
+    ] {
+        assert!(matches!(
+            parse_geo_keys(&bad_short, &[3857.0], None),
+            Err(TiffError::Corrupt {
+                tag: Some(TAG_GEO_KEY_DIRECTORY),
+                ..
+            })
+        ));
+    }
+
+    // Scalar DOUBLE keys require tiff_tag_loc == TAG_GEO_DOUBLE_PARAMS, count == 1, and in-bounds offset.
+    for bad_double in [
+        [
+            1,
+            1,
+            0,
+            1,
+            GEOKEY_GEOG_SEMI_MAJOR_AXIS,
+            TAG_GEO_DOUBLE_PARAMS,
+            0,
+            0,
+        ],
+        [
+            1,
+            1,
+            0,
+            1,
+            GEOKEY_GEOG_SEMI_MAJOR_AXIS,
+            TAG_GEO_DOUBLE_PARAMS,
+            2,
+            0,
+        ],
+        [1, 1, 0, 1, GEOKEY_GEOG_SEMI_MAJOR_AXIS, 0, 1, 0],
+    ] {
+        assert!(matches!(
+            parse_geo_keys(&bad_double, &[6_378_137.0, 6_356_752.314], None),
+            Err(TiffError::Corrupt {
+                tag: Some(TAG_GEO_KEY_DIRECTORY),
+                ..
+            })
+        ));
+    }
+    let oob_double = [
+        1,
+        1,
+        0,
+        1,
+        GEOKEY_GEOG_SEMI_MAJOR_AXIS,
+        TAG_GEO_DOUBLE_PARAMS,
+        1,
+        2,
+    ];
+    assert!(matches!(
+        parse_geo_keys(&oob_double, &[6_378_137.0], None),
+        Err(TiffError::Corrupt {
+            tag: Some(TAG_GEO_DOUBLE_PARAMS),
+            ..
+        })
+    ));
+
+    // ASCII keys require tiff_tag_loc == TAG_GEO_ASCII_PARAMS, present tag, and in-bounds slice.
+    let bad_ascii_loc = [1, 1, 0, 1, GEOKEY_GT_CITATION, 0, 1, 0];
+    assert!(matches!(
+        parse_geo_keys(&bad_ascii_loc, &[], Some(b"WGS84|")),
+        Err(TiffError::Corrupt {
+            tag: Some(TAG_GEO_KEY_DIRECTORY),
+            ..
+        })
+    ));
+    let missing_ascii = [1, 1, 0, 1, GEOKEY_GT_CITATION, TAG_GEO_ASCII_PARAMS, 5, 0];
+    assert!(matches!(
+        parse_geo_keys(&missing_ascii, &[], None),
+        Err(TiffError::Corrupt {
+            tag: Some(TAG_GEO_ASCII_PARAMS),
+            ..
+        })
+    ));
+    let oob_ascii = [1, 1, 0, 1, GEOKEY_PCS_CITATION, TAG_GEO_ASCII_PARAMS, 10, 0];
+    assert!(matches!(
+        parse_geo_keys(&oob_ascii, &[], Some(b"WGS84|")),
+        Err(TiffError::Corrupt {
+            tag: Some(TAG_GEO_ASCII_PARAMS),
+            ..
+        })
+    ));
+
+    // Unknown GeoKeys (e.g. GeogTOWGS84GeoKey array with count = 7) remain ignored.
+    let unknown_array: [u16; 12] = [
+        1,
+        1,
+        0,
+        2,
+        2062,
+        TAG_GEO_DOUBLE_PARAMS,
+        7,
+        0,
+        GEOKEY_GEOGRAPHIC_TYPE,
+        0,
+        1,
+        4326,
+    ];
+    let gk = parse_geo_keys(&unknown_array, &[0.0; 7], None).unwrap();
+    assert_eq!(gk.geographic_type, Some(4326));
 }
