@@ -286,7 +286,6 @@ fn issue_41_gdal_meta_comments_cdata_and_invalid_sample_attr() {
 }
 
 #[test]
-#[ignore = "tracks #43: parse_grids ignores next_ifd chains inside SubIFDs"]
 fn issue_43_parse_grids_follows_next_ifd_chains_inside_subifds() {
     let root = IfdBuilder::base_tiled_4x4(1);
     let sub_a = IfdBuilder::base_tiled_4x4(1);
