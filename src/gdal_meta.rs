@@ -89,43 +89,142 @@ fn unescape_gdal_item_value(input: &str) -> Cow<'_, str> {
     Cow::Owned(unescape_xml_once(&first).into_owned())
 }
 
-/// Extract a quoted attribute value (`key="..."` or `key='...'`) from raw tag attributes.
+/// Extract a quoted XML 1.0 attribute value (`key = "..."` or `key = '...'`) from raw tag
+/// attributes, skipping over quoted values of preceding attributes so substrings inside values
+/// are never mistaken for attribute names.
 fn extract_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
     let bytes = attrs.as_bytes();
-    let mut offset = 0;
-    while let Some(pos) = attrs[offset..].find(key) {
-        let start = offset + pos;
-        let boundary_ok = start == 0 || bytes[start - 1].is_ascii_whitespace();
-        let after_key = start + key.len();
-        if boundary_ok && after_key + 1 < attrs.len() && bytes[after_key] == b'=' {
-            let quote = bytes[after_key + 1];
-            if quote == b'"' || quote == b'\'' {
-                let val_start = after_key + 2;
-                let rest = &attrs[val_start..];
-                return rest.find(quote as char).map(|end| &rest[..end]);
-            }
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
         }
-        offset = after_key;
+        if i >= bytes.len() || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'"' | b'\'')
+        {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        if name.is_empty() {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val = &attrs[val_start..i];
+        i += 1;
+        if name == key {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Find the byte index of the closing `>` of an XML start tag, ignoring `>` inside quoted
+/// attribute values.
+fn find_tag_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Find the next XML 1.0 `</Item` + optional ASCII whitespace + `>` end tag, returning
+/// `(body_end_offset, after_end_tag_offset)`.
+fn find_item_end_tag(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = s[offset..].find("</Item") {
+        let start = offset + pos;
+        let mut i = start + 6;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'>' {
+            return Some((start, i + 1));
+        }
+        offset = start + 6;
     }
     None
 }
 
 /// Advance `rest` to the next non-self-closing `<Item ...>...</Item>` element,
-/// returning `(raw_attrs, trimmed_value)`.
+/// skipping XML comments (`<!-- ... -->`) and CDATA sections, and returning
+/// `(raw_attrs, trimmed_value)`.
 fn next_item<'a>(rest: &mut &'a str) -> Option<(&'a str, &'a str)> {
-    while let Some(pos) = rest.find("<Item ") {
-        *rest = &rest[pos + 6..];
-        let tag_end = rest.find('>')?;
-        let attrs = &rest[..tag_end];
-        *rest = &rest[tag_end + 1..];
-        // Self-closing `<Item .../>` has no body; do not swallow up to a later `</Item>`!
-        if attrs.trim_end().ends_with('/') {
+    while let Some(lt) = rest.find('<') {
+        let after_lt = &rest[lt..];
+        if let Some(comment) = after_lt.strip_prefix("<!--") {
+            let Some(end) = comment.find("-->") else {
+                *rest = "";
+                return None;
+            };
+            *rest = &comment[end + 3..];
             continue;
         }
-        let val_end = rest.find("</Item>")?;
-        let val_str = rest[..val_end].trim();
-        *rest = &rest[val_end + 7..];
-        return Some((attrs, val_str));
+        if let Some(cdata) = after_lt.strip_prefix("<![CDATA[") {
+            let Some(end) = cdata.find("]]>") else {
+                *rest = "";
+                return None;
+            };
+            *rest = &cdata[end + 3..];
+            continue;
+        }
+        if let Some(after_item) = after_lt.strip_prefix("<Item") {
+            let next_byte = after_item.as_bytes().first().copied();
+            if next_byte.is_some_and(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/') {
+                let tag_end = find_tag_end(after_item)?;
+                let raw_attrs = &after_item[..tag_end];
+                *rest = &after_item[tag_end + 1..];
+                // Self-closing `<Item .../>` has no body; do not swallow up to a later `</Item>`!
+                if raw_attrs.trim_end().ends_with('/') {
+                    continue;
+                }
+                let (val_end, after_end) = find_item_end_tag(rest)?;
+                let val_str = rest[..val_end].trim();
+                *rest = &rest[after_end..];
+                return Some((raw_attrs, val_str));
+            }
+        }
+        *rest = &after_lt[1..];
     }
     None
 }

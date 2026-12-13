@@ -131,3 +131,34 @@ fn ordinary_tags_do_not_override_calibration_or_broadcast() {
     );
     assert_eq!((bands[1].scale, bands[1].offset), (1., 0.));
 }
+
+#[test]
+fn xml_scanner_handles_quoted_values_whitespace_and_comments() {
+    let xml = concat!(
+        "<GDALMetadata>",
+        "<!-- <Item name=\"SCALE\" role=\"scale\" sample=\"0\">999</Item> -->",
+        "<Item name='note domain=\"xml:ESRI\"' sample=\"0\">keep</Item>",
+        "<Item name='note role=\"scale\"' sample=\"0\">42</Item>",
+        "<Item name='note sample=\"1\"' sample=\"0\">b0</Item>",
+        "<Item name=\"a > b\" sample=\"0\">gt</Item >",
+        "<Item\n  name = \"SCALE\" role = \"scale\" sample = \"0\">0.25</Item>",
+        "<Item name=\"skip > me\" sample=\"0\"/>",
+        "<Item\tname=\"UNITS\" sample=\"1\">m</Item\n>",
+        "</GDALMetadata>",
+    );
+    let bands = parse_bands(xml, 2);
+    assert_eq!(bands[0].scale, 0.25);
+    assert_eq!(
+        bands[0].metadata,
+        vec![
+            (r#"note domain="xml:ESRI""#.to_string(), "keep".to_string()),
+            (r#"note role="scale""#.to_string(), "42".to_string()),
+            (r#"note sample="1""#.to_string(), "b0".to_string()),
+            ("a > b".to_string(), "gt".to_string()),
+        ]
+    );
+    assert_eq!(
+        bands[1].metadata,
+        vec![("UNITS".to_string(), "m".to_string())]
+    );
+}
