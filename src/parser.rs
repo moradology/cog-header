@@ -572,7 +572,7 @@ fn parse_geo_keys(
     }
 
     let mut gk = GeoKeys::default();
-    for entry in raw_keys[4..required_len].chunks_exact(4) {
+    for entry in raw_keys[4..required_len].as_chunks::<4>().0 {
         let key_id = entry[0];
         let tiff_tag_loc = entry[1];
         let count = entry[2];
