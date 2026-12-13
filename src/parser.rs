@@ -1686,14 +1686,23 @@ fn finalize_single_ifd(
         .into());
     }
 
-    // GDAL exposes <=8-bit 1-band unsigned integer TIFFs with Photometric=MinIsWhite and no
-    // ColorMap as an inverted grayscale palette (0 = white, max = black). Limiting this to
-    // <=8 bits keeps the palette at <=256 entries; deeper MinIsWhite images keep raw values.
-    if is_full_res
-        && raw.photometric == 0
-        && raw.samples_per_pixel == 1
-        && state.color_map.is_none()
+    if raw.width == 0
+        || raw.height == 0
+        || raw.samples_per_pixel == 0
+        || raw.samples_per_pixel > MAX_SAMPLES_PER_PIXEL
+        || raw.width > i32::MAX as u32
+        || raw.height > i32::MAX as u32
     {
+        return Err(TiffError::corrupt(
+            "IFD has invalid width, height, or samples_per_pixel",
+        ));
+    }
+
+    // GDAL exposes <=8-bit unsigned integer TIFFs with Photometric=MinIsWhite and no
+    // ColorMap (including grayscale + ExtraSamples such as alpha) as an inverted grayscale
+    // palette on band 1 (0 = white, max = black). Limiting this to <=8 bits keeps the
+    // palette at <=256 entries; deeper MinIsWhite images keep raw values.
+    if is_full_res && raw.photometric == 0 && state.color_map.is_none() {
         let max_val: Option<usize> = match sample_type {
             SampleType::Uint1 => Some(1),
             SampleType::Uint4 => Some(15),
@@ -1709,18 +1718,6 @@ fn finalize_single_ifd(
             }
             state.color_map = Some(lut);
         }
-    }
-
-    if raw.width == 0
-        || raw.height == 0
-        || raw.samples_per_pixel == 0
-        || raw.samples_per_pixel > MAX_SAMPLES_PER_PIXEL
-        || raw.width > i32::MAX as u32
-        || raw.height > i32::MAX as u32
-    {
-        return Err(TiffError::corrupt(
-            "IFD has invalid width, height, or samples_per_pixel",
-        ));
     }
 
     // Ignore reduced-resolution IFDs that are not strictly smaller than the full-resolution

@@ -174,6 +174,25 @@ fn miniswhite_synthesizes_inverted_grayscale_palette() {
 }
 
 #[test]
+fn miniswhite_with_alpha_extra_sample_synthesizes_inverted_palette() {
+    let buf = crate::fixture::RawTiffBuilder::new(4, 4)
+        .bands(2)
+        .photometric(0)
+        .extra_samples(2)
+        .pixels_bytes(vec![0u8; 32])
+        .build();
+    let cog = parse_cog(&buf).expect("parse MinIsWhite + alpha TIFF");
+    assert_eq!(cog.full_res().layout().samples_per_pixel(), 2);
+    assert_eq!(cog.full_res().layout().extra_samples(), &[2]);
+    let pal = cog
+        .color_map()
+        .expect("MinIsWhite + alpha should synthesize inverted palette");
+    assert_eq!(pal.len(), 256);
+    assert_eq!(pal[0], [255, 255, 255, 255]);
+    assert_eq!(pal[255], [0, 0, 0, 255]);
+}
+
+#[test]
 fn miniswhite_uint16_preserves_photometric_without_synthesizing_palette() {
     let buf = crate::fixture::RawTiffBuilder::new(2, 2)
         .bps(16)
