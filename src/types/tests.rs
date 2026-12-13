@@ -462,3 +462,24 @@ fn standard_conversions_defaults_and_display_impls() {
     assert_eq!(Chunking::Tiles.to_string(), "tiles");
     assert_eq!(Chunking::Strips { rows_per_strip: 8 }.to_string(), "strips");
 }
+
+#[test]
+fn sample_type_row_bytes_handles_sub_byte_and_packed_boundaries() {
+    assert_eq!(SampleType::Uint1.row_bytes(usize::MAX, 8), Some(usize::MAX));
+    assert_eq!(SampleType::Uint1.row_bytes(usize::MAX, 9), None);
+
+    assert_eq!(SampleType::Uint4.row_bytes(usize::MAX, 2), Some(usize::MAX));
+    assert_eq!(SampleType::Uint4.row_bytes(usize::MAX, 3), None);
+
+    let max_u12_samples = (usize::MAX / 3) * 2;
+    assert_eq!(
+        SampleType::Uint12.row_bytes(max_u12_samples, 1),
+        Some(usize::try_from((max_u12_samples as u128 * 3).div_ceil(2)).unwrap())
+    );
+    assert_eq!(SampleType::Uint12.row_bytes(usize::MAX, 1), None);
+
+    assert_eq!(SampleType::Uint8.row_bytes(usize::MAX, 1), Some(usize::MAX));
+    assert_eq!(SampleType::Uint8.row_bytes(usize::MAX, 2), None);
+    assert_eq!(SampleType::Uint16.row_bytes(usize::MAX, 1), None);
+    assert_eq!(SampleType::Uint12.row_bytes(0, usize::MAX), Some(0));
+}

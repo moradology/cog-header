@@ -414,7 +414,6 @@ END_GROUP = IMAGE
 }
 
 #[test]
-#[ignore = "tracks #48: SampleType::row_bytes overflows intermediate multiplication for representable Uint12/Uint1/Uint4 scanlines"]
 fn issue_48_sample_type_row_bytes_intermediate_overflow() {
     let width = (usize::MAX / 3) + 1;
     let expected_u12 = usize::try_from((width as u128 * 3).div_ceil(2)).unwrap();

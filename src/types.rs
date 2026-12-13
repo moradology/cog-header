@@ -192,17 +192,30 @@ impl SampleType {
     /// samples. Sub-byte / packed types (`Uint1`, `Uint4`, `Uint12`) pad each row to a byte.
     #[inline]
     pub const fn row_bytes(self, width: usize, bands_in_block: usize) -> Option<usize> {
-        let Some(samples) = width.checked_mul(bands_in_block) else {
+        let Some(samples) = (width as u128).checked_mul(bands_in_block as u128) else {
             return None;
         };
-        match self {
-            Self::Uint1 => Some(samples.div_ceil(8)),
-            Self::Uint4 => Some(samples.div_ceil(2)),
-            Self::Uint12 => match samples.checked_mul(3) {
-                Some(n) => Some(n.div_ceil(2)),
-                None => None,
-            },
-            _ => samples.checked_mul(self.bytes_per_sample()),
+        let bytes = match self {
+            Self::Uint1 => samples.div_ceil(8),
+            Self::Uint4 => samples.div_ceil(2),
+            Self::Uint12 => {
+                // ceil(samples * 3 / 2) == samples + ceil(samples / 2), avoiding * 3 overflow.
+                let Some(n) = samples.checked_add(samples.div_ceil(2)) else {
+                    return None;
+                };
+                n
+            }
+            _ => {
+                let Some(n) = samples.checked_mul(self.bytes_per_sample() as u128) else {
+                    return None;
+                };
+                n
+            }
+        };
+        if bytes <= usize::MAX as u128 {
+            Some(bytes as usize)
+        } else {
+            None
         }
     }
 }
