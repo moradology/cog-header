@@ -765,5 +765,8 @@ fn gdal_metadata_entities_and_trailing_whitespace_match_gdal_3_12_54() {
     let b0 = idx.band(0).unwrap();
     assert_eq!(b0.description(), "Red  ");
     assert!((b0.scale() - 2.5).abs() < 1e-12);
-    assert_eq!(b0.metadata(), &[("LABEL".to_string(), "Blue  ".to_string())]);
+    assert_eq!(
+        b0.metadata(),
+        &[("LABEL".to_string(), "Blue  ".to_string())]
+    );
 }
