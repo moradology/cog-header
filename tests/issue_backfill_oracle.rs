@@ -10,11 +10,13 @@ use cog_header::{
     parse_grids,
 };
 
+type RawIfdEntry = (u16, u16, u32, Vec<u8>);
+
 /// Simple Classic little-endian TIFF builder supporting multiple IFDs and arbitrary out-of-line
 /// tag payloads.
 #[derive(Clone)]
 struct IfdBuilder {
-    entries: Vec<(u16, u16, u32, Vec<u8>)>,
+    entries: Vec<RawIfdEntry>,
 }
 
 impl IfdBuilder {
@@ -103,7 +105,7 @@ fn build_tiff(
     sub_ifd_patches: &[(usize, usize)],
 ) -> Vec<u8> {
     assert_eq!(ifds.len(), next_links.len());
-    let mut sorted_ifds: Vec<Vec<(u16, u16, u32, Vec<u8>)>> = ifds
+    let mut sorted_ifds: Vec<Vec<RawIfdEntry>> = ifds
         .iter()
         .map(|b| {
             let mut e = b.entries.clone();
