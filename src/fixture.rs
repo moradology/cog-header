@@ -7,7 +7,7 @@ use crate::geo::{Affine2D, GeoKeys, PixelTransform};
 use crate::index::{CogIndex, GeorefSource, OwnedBand, RpcState};
 use crate::types::{
     BlockLayout, ByteOrder, Chunking, Compression, Ifd, Photometric, PlanarConfig, Predictor,
-    SampleType, TiffVariant, TileEntry,
+    SampleType, TiffVariant, TileTable,
 };
 
 /// Fluent builder for hand-made [`Ifd`] stubs (bypasses the parser's validation on purpose).
@@ -101,12 +101,8 @@ impl IfdBuilder {
         let photometric =
             self.photometric
                 .unwrap_or(if self.samples_per_pixel >= 3 { 2 } else { 1 });
-        let tiles = self
-            .tiles
-            .unwrap_or_else(|| vec![(0, 128); n_tiles])
-            .into_iter()
-            .map(|(offset, len)| TileEntry { offset, len })
-            .collect();
+        let entries = self.tiles.unwrap_or_else(|| vec![(0, 128); n_tiles]);
+        let tiles = TileTable::try_from_fn(entries.len() as u64, |i| Ok(entries[i])).unwrap();
         Ifd {
             offset: 8,
             width: self.width,

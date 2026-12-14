@@ -121,6 +121,7 @@ pub use index::{
 pub use parser::gtg::{Grid, parse_grids};
 pub use parser::{parse_cog, parse_cog_with_limits, parse_gdal_nodata};
 pub use types::{
-    BlockLayout, ByteOrder, ByteRange, Chunking, Compression, Ifd, MaskBlockLayout, MaskIfd,
-    Photometric, PlanarConfig, Predictor, SampleType, TiffVariant, TileLocation, YCbCrParams,
+    BlockLayout, ByteOrder, ByteRange, Chunking, Compression, Ifd, IfdParts, MaskBlockLayout,
+    MaskIfd, MaskIfdParts, Photometric, PlanarConfig, Predictor, SampleType, TiffVariant,
+    TileLocation, TileTable, TileTableSummary, YCbCrParams,
 };
