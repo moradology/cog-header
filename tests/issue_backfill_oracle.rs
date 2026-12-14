@@ -4,7 +4,6 @@
 //! Each test asserts the **correct** post-fix behavior and MUST FAIL on current code when run
 //! with `cargo test --all-features --test issue_backfill_oracle -- --ignored`.
 
-use cog_header::rpc::{parse_rpc_gdal_metadata_items, parse_rpc_rpb};
 use cog_header::{
     Compression, OwnedBand, ParseLimits, SampleType, TiffError, parse_cog, parse_cog_with_limits,
     parse_grids,
@@ -371,7 +370,7 @@ BEGIN_GROUP = IMAGE
     sampDenCoef = (1, 0,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 END_GROUP = IMAGE
 "#;
-    let rpc = parse_rpc_rpb(rpb).expect("valid RPB without errBias/errRand");
+    let rpc = cog_header::Rpc::from_rpb(rpb).expect("valid RPB without errBias/errRand");
     assert_eq!(
         rpc.coeffs().err_bias,
         -1.0,
@@ -399,8 +398,8 @@ END_GROUP = IMAGE
         ("SAMP_NUM_COEFF", "0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"),
         ("SAMP_DEN_COEFF", "1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"),
     ];
-    let rpc_gdal =
-        parse_rpc_gdal_metadata_items(gdal_items, false).expect("valid GDAL RPC without ERR_BIAS");
+    let rpc_gdal = cog_header::Rpc::from_gdal_metadata_items(gdal_items, false)
+        .expect("valid GDAL RPC without ERR_BIAS");
     assert_eq!(
         rpc_gdal.coeffs().err_bias,
         -1.0,

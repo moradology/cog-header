@@ -17,7 +17,7 @@
 //! | CRS / EPSG | [`CogIndex::epsg`], [`GeoKeys`] |
 //! | Nodata, scale/offset, band metadata | [`CogIndex::nodata`], [`CogIndex::band`] |
 //! | GCPs | [`fit_gcps`], [`GcpFit`], [`GcpPoly`] |
-//! | RPC00B (tag 50844, GDAL `RPC` domain, `.RPB`) | [`CogIndex::rpc`], [`Rpc`], [`rpc`] |
+//! | RPC00B (tag 50844, GDAL `RPC` domain, `.RPB`) | [`CogIndex::rpc`], [`Rpc`] |
 //! | Tag and field-type IDs | [`tags`] |
 //!
 //! # Example
@@ -101,7 +101,7 @@ mod geo;
 mod index;
 mod math;
 mod parser;
-pub mod rpc;
+mod rpc;
 pub mod tags;
 mod types;
 

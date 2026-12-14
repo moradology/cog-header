@@ -46,7 +46,7 @@ fn parse_coeff_20(s: &str) -> Option<[f64; 20]> {
 /// Parse a GDAL-style boolean flag: `yes`, `true` (case-insensitive) or `1` are `true`.
 #[inline]
 #[must_use]
-pub fn parse_bool_flag(s: &str) -> bool {
+pub(crate) fn parse_bool_flag(s: &str) -> bool {
     let t = s.trim();
     t.eq_ignore_ascii_case("yes") || t.eq_ignore_ascii_case("true") || t == "1"
 }
@@ -57,7 +57,7 @@ pub fn parse_bool_flag(s: &str) -> bool {
 ///
 /// [`TiffError::InvalidRpc`] unless `vals` has exactly 92 elements and passes [`Rpc::new`]
 /// validation.
-pub fn parse_rpc_tag_50844(vals: &[f64], pixel_is_area: bool) -> Result<Rpc, TiffError> {
+pub(crate) fn parse_rpc_tag_50844(vals: &[f64], pixel_is_area: bool) -> Result<Rpc, TiffError> {
     if vals.len() != 92 {
         return Err(TiffError::invalid_rpc(
             "RPCCoefficientTag (50844) must have exactly 92 values",
@@ -244,7 +244,7 @@ impl RpcBuilder {
 ///
 /// [`TiffError::InvalidRpc`] when a required item is missing, unparseable, or fails [`Rpc::new`]
 /// validation.
-pub fn parse_rpc_gdal_metadata_items<K, V>(
+pub(crate) fn parse_rpc_gdal_metadata_items<K, V>(
     items: impl IntoIterator<Item = (K, V)>,
     mut pixel_is_area: bool,
 ) -> Result<Rpc, TiffError>
@@ -274,37 +274,11 @@ where
 /// Parse and validate a `.RPB` sidecar text file (DigitalGlobe / Maxar / Planet `RPC00B` or
 /// `RPC00A`).
 ///
-/// # Example
-///
-/// ```
-/// use cog_header::{TiffError, rpc::parse_rpc_rpb};
-///
-/// let rpb = r#"
-/// SpecId = "RPC00B";
-/// BEGIN_GROUP = IMAGE
-///     lineOffset = 500; sampOffset = 500;
-///     latOffset = 37.75; longOffset = -122.25; heightOffset = 100;
-///     lineScale = 500; sampScale = 500;
-///     latScale = 0.05; longScale = 0.05; heightScale = 500;
-///     lineNumCoef = (0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-///     lineDenCoef = (1, 0,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-///     sampNumCoef = (0, 1,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-///     sampDenCoef = (1, 0,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-/// END_GROUP = IMAGE
-/// "#;
-///
-/// let rpc = parse_rpc_rpb(rpb)?;
-/// // `tangent_affine()` maps pixel-corner (col, row) -> WGS84 (lon_deg, lat_deg).
-/// let (lon, lat) = rpc.tangent_affine().forward(500.5, 500.5);
-/// assert!((lon - (-122.25)).abs() < 1e-9 && (lat - 37.75).abs() < 1e-9);
-/// # Ok::<(), TiffError>(())
-/// ```
-///
 /// # Errors
 ///
 /// [`TiffError::InvalidRpc`] when a required field is missing, unparseable, or fails [`Rpc::new`]
 /// validation.
-pub fn parse_rpc_rpb(text: &str) -> Result<Rpc, TiffError> {
+pub(crate) fn parse_rpc_rpb(text: &str) -> Result<Rpc, TiffError> {
     let mut is_rpc00a = false;
     let mut b = RpcBuilder::default();
 

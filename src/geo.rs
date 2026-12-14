@@ -403,7 +403,31 @@ impl Rpc {
     /// Parse and validate a `.RPB` sidecar text file (DigitalGlobe / Maxar / Planet `RPC00B` or
     /// `RPC00A`) in one call.
     ///
-    /// Shorthand for [`crate::rpc::parse_rpc_rpb`].
+    /// # Example
+    ///
+    /// ```
+    /// use cog_header::{Rpc, TiffError};
+    ///
+    /// let rpb = r#"
+    /// SpecId = "RPC00B";
+    /// BEGIN_GROUP = IMAGE
+    ///     lineOffset = 500; sampOffset = 500;
+    ///     latOffset = 37.75; longOffset = -122.25; heightOffset = 100;
+    ///     lineScale = 500; sampScale = 500;
+    ///     latScale = 0.05; longScale = 0.05; heightScale = 500;
+    ///     lineNumCoef = (0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    ///     lineDenCoef = (1, 0,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    ///     sampNumCoef = (0, 1,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    ///     sampDenCoef = (1, 0,  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    /// END_GROUP = IMAGE
+    /// "#;
+    ///
+    /// let rpc = Rpc::from_rpb(rpb)?;
+    /// // `tangent_affine()` maps pixel-corner (col, row) -> WGS84 (lon_deg, lat_deg).
+    /// let (lon, lat) = rpc.tangent_affine().forward(500.5, 500.5);
+    /// assert!((lon - (-122.25)).abs() < 1e-9 && (lat - 37.75).abs() < 1e-9);
+    /// # Ok::<(), TiffError>(())
+    /// ```
     ///
     /// # Errors
     ///
@@ -415,8 +439,6 @@ impl Rpc {
 
     /// Parse and validate the 92-double `RPCCoefficientTag` (TIFF tag 50844) layout in one call.
     ///
-    /// Shorthand for [`crate::rpc::parse_rpc_tag_50844`].
-    ///
     /// # Errors
     ///
     /// [`TiffError::InvalidRpc`] if `vals.len() != 92` or the model fails validation.
@@ -425,8 +447,6 @@ impl Rpc {
     }
 
     /// Parse and validate `GDAL_METADATA` `domain="RPC"` `(name, value)` items in one call.
-    ///
-    /// Shorthand for [`crate::rpc::parse_rpc_gdal_metadata_items`].
     ///
     /// # Errors
     ///
