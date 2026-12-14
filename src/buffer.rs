@@ -3,10 +3,15 @@
 #[allow(unused_imports)]
 use crate::prelude::*;
 
+use core::future::Future;
+use core::ops::Range;
+
 use crate::error::TiffError;
 use crate::index::CogIndex;
 use crate::types::ByteRange;
 
+/// Default [`ParseLimits::max_rounds`].
+pub(crate) const DEFAULT_MAX_ROUNDS: usize = 64;
 /// Default [`ParseLimits::max_ifds`].
 pub(crate) const DEFAULT_MAX_IFDS: usize = 4096;
 /// Default [`ParseLimits::max_metadata_bytes`] (64 MiB).
@@ -43,6 +48,18 @@ pub struct ParseLimits {
     /// Maximum byte size of a `JPEGTables` (tag 347) payload.
     /// Default: 64 KiB.
     pub max_jpeg_tables_bytes: usize,
+    /// Maximum number of fetch waves (rounds of [`Parse::Incomplete`]) that the driver loops
+    /// [`HeaderBuffer::parse_with`] and [`HeaderBuffer::parse_blocking`] will issue.
+    ///
+    /// Every wave is one network round trip, so this bounds the latency and request count a
+    /// hostile file can force with a long chain of IFDs, each of which is only discoverable
+    /// after the previous one has been fetched. Exceeding it returns
+    /// [`TiffError::LimitExceeded`] with `limit: "max_rounds"`.
+    ///
+    /// [`CogIndex::open_with`] and [`CogIndex::open_blocking`] always use the default; call the
+    /// `HeaderBuffer` drivers to use a different value. [`HeaderBuffer::parse`] performs no I/O
+    /// and ignores this field. Default: 64.
+    pub max_rounds: usize,
 }
 
 impl ParseLimits {
@@ -55,6 +72,7 @@ impl ParseLimits {
             max_ifd_entries: DEFAULT_MAX_IFD_ENTRIES,
             max_tag_array_bytes: DEFAULT_MAX_TAG_ARRAY_BYTES,
             max_jpeg_tables_bytes: DEFAULT_MAX_JPEG_TABLES_BYTES,
+            max_rounds: DEFAULT_MAX_ROUNDS,
         }
     }
 }
@@ -339,6 +357,130 @@ impl HeaderBuffer {
             Ok(index) => Parse::Complete(index),
             Err(missing) => Parse::Incomplete(self.subtract_resident(missing)),
         })
+    }
+
+    /// Drive [`Self::parse`] to completion with an async *wave closure*.
+    ///
+    /// Each time the parser reports [`Parse::Incomplete`], `fetch` is called once with **all**
+    /// missing ranges (one wave = one round trip) and must return one buffer per range, in the
+    /// same order. Short reads become [`TiffError::Truncated`]. At most
+    /// [`ParseLimits::max_rounds`] waves are issued; exceeding it yields
+    /// [`TiffError::LimitExceeded`] (`limit: "max_rounds"`).
+    ///
+    /// The returned future borrows `self` and is `Send` whenever `fetch` and its futures are.
+    ///
+    /// # Writing the closure
+    ///
+    /// `fetch` is an ordinary `FnMut(Vec<Range<u64>>) -> Fut`, so an *async closure* works
+    /// directly. Use `async |r| ...` when the closure only needs to borrow state that outlives
+    /// the parse (for example a shared `&client`); use `async move |r| ...` when it must own
+    /// its captures, e.g. a cloned `Arc` handle, or when the future has to be `'static` to be
+    /// spawned on a multi-threaded executor. The closure is called once per wave, so owned
+    /// captures should be cheap to reuse (clone a handle inside, don't move a value out).
+    /// Note that a non-`move` async closure cannot *mutably* borrow its environment across
+    /// waves: the returned future would borrow the closure itself, which `Fut` cannot express.
+    ///
+    /// ```no_run
+    /// use cog_header::{CogIndex, HeaderBuffer, ParseLimits, TiffError};
+    /// use std::ops::Range;
+    ///
+    /// async fn read(_file: &[u8], rs: &[Range<u64>]) -> Vec<Vec<u8>> { vec![vec![]; rs.len()] }
+    ///
+    /// async fn open(file: &[u8]) -> Result<CogIndex, TiffError> {
+    ///     let mut buf = HeaderBuffer::new();
+    ///     // Borrowing closure: `file` outlives the parse.
+    ///     buf.parse_with(&ParseLimits::default(), async |rs: Vec<Range<u64>>| {
+    ///         Ok::<_, TiffError>(read(file, &rs).await)
+    ///     })
+    ///     .await
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Any parse error, the caller's fetch error `E`, a response with the wrong number of
+    /// buffers ([`TiffError::Corrupt`]), or the round limit.
+    pub async fn parse_with<F, Fut, E>(
+        &mut self,
+        limits: &ParseLimits,
+        mut fetch: F,
+    ) -> Result<CogIndex, E>
+    where
+        F: FnMut(Vec<Range<u64>>) -> Fut,
+        Fut: Future<Output = Result<Vec<Vec<u8>>, E>>,
+        E: From<TiffError>,
+    {
+        let mut rounds = 0usize;
+        loop {
+            let missing = match self.parse(limits)? {
+                Parse::Complete(index) => return Ok(index),
+                Parse::Incomplete(missing) => missing,
+            };
+            rounds = self.begin_wave(rounds, limits)?;
+            let bodies = fetch(missing.iter().map(|r| (*r).into()).collect()).await?;
+            self.apply_wave(&missing, bodies)?;
+        }
+    }
+
+    /// Blocking twin of [`Self::parse_with`], for synchronous readers (files, `pread`, blocking
+    /// HTTP). `fetch` receives all missing ranges for one wave and returns one buffer per
+    /// range, in order. Honors [`ParseLimits::max_rounds`].
+    ///
+    /// ```no_run
+    /// use cog_header::{HeaderBuffer, ParseLimits, TiffError};
+    ///
+    /// let mut buf = HeaderBuffer::new();
+    /// let index = buf.parse_blocking(&ParseLimits::default(), |ranges| {
+    ///     Ok::<_, TiffError>(ranges.iter().map(|_| Vec::new()).collect())
+    /// });
+    /// # let _ = index;
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::parse_with`].
+    pub fn parse_blocking<F, E>(
+        &mut self,
+        limits: &ParseLimits,
+        mut fetch: F,
+    ) -> Result<CogIndex, E>
+    where
+        F: FnMut(Vec<Range<u64>>) -> Result<Vec<Vec<u8>>, E>,
+        E: From<TiffError>,
+    {
+        let mut rounds = 0usize;
+        loop {
+            let missing = match self.parse(limits)? {
+                Parse::Complete(index) => return Ok(index),
+                Parse::Incomplete(missing) => missing,
+            };
+            rounds = self.begin_wave(rounds, limits)?;
+            let bodies = fetch(missing.iter().map(|r| (*r).into()).collect())?;
+            self.apply_wave(&missing, bodies)?;
+        }
+    }
+
+    fn begin_wave(&self, rounds: usize, limits: &ParseLimits) -> Result<usize, TiffError> {
+        if rounds >= limits.max_rounds {
+            return Err(TiffError::limit(
+                "max_rounds",
+                rounds as u64 + 1,
+                limits.max_rounds as u64,
+            ));
+        }
+        Ok(rounds + 1)
+    }
+
+    fn apply_wave(&mut self, ranges: &[ByteRange], bodies: Vec<Vec<u8>>) -> Result<(), TiffError> {
+        if bodies.len() != ranges.len() {
+            return Err(TiffError::corrupt(
+                "fetch returned a different number of buffers than ranges requested",
+            ));
+        }
+        for (r, b) in ranges.iter().zip(bodies) {
+            self.insert_range_owned(*r, b)?;
+        }
+        Ok(())
     }
 
     /// Slice `[offset, offset + len)` if it lies inside one chunk.
