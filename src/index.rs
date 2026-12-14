@@ -4,7 +4,11 @@
 #[allow(unused_imports)]
 use crate::prelude::*;
 
+use core::future::Future;
 use core::iter::FusedIterator;
+use core::ops::Range;
+
+use crate::buffer::{HeaderBuffer, ParseLimits};
 
 use crate::error::TiffError;
 use crate::geo::{GeoKeys, PixelTransform, Rpc};
@@ -272,6 +276,71 @@ pub struct CogIndex {
 }
 
 impl CogIndex {
+    /// Open a COG from a speculative `prefix` (bytes at file offset 0, possibly empty or short)
+    /// plus an async *wave closure*: `fetch` receives every range the parser needs in one
+    /// `Vec<Range<u64>>` and returns one buffer per range, in order.
+    ///
+    /// Bounded by the default [`ParseLimits`], including [`ParseLimits::max_rounds`] (64); use
+    /// [`HeaderBuffer::parse_with`] to customize limits.
+    ///
+    /// The returned future borrows `prefix`, so pass a reference that outlives the `.await`
+    /// (`&prefix`, not a temporary), and is `Send` whenever `fetch` and its futures are. Use
+    /// `async |r| ...` if the closure only borrows state that outlives the call, and
+    /// `async move |r| ...` if it must own its captures (e.g. a cloned client handle, or a
+    /// `'static` future for spawning). See [`HeaderBuffer::parse_with`] for details.
+    ///
+    /// ```no_run
+    /// use cog_header::{CogIndex, TiffError};
+    /// use std::ops::Range;
+    ///
+    /// async fn open(prefix: Vec<u8>) -> Result<CogIndex, TiffError> {
+    ///     CogIndex::open_with(&prefix, async move |rs: Vec<Range<u64>>| {
+    ///         Ok::<_, TiffError>(rs.iter().map(|_| Vec::new()).collect())
+    ///     })
+    ///     .await
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Parse errors, fetch errors `E`, or [`TiffError::LimitExceeded`].
+    pub async fn open_with<F, Fut, E>(prefix: &[u8], fetch: F) -> Result<Self, E>
+    where
+        F: FnMut(Vec<Range<u64>>) -> Fut,
+        Fut: Future<Output = Result<Vec<Vec<u8>>, E>>,
+        E: From<TiffError>,
+    {
+        let mut buf = HeaderBuffer::new();
+        buf.insert(0, prefix);
+        buf.parse_with(&ParseLimits::default(), fetch).await
+    }
+
+    /// Blocking twin of [`Self::open_with`], for synchronous readers. Uses the default
+    /// [`ParseLimits`] (including [`ParseLimits::max_rounds`]).
+    ///
+    /// ```no_run
+    /// use cog_header::{CogIndex, TiffError};
+    ///
+    /// let prefix: Vec<u8> = Vec::new();
+    /// let index = CogIndex::open_blocking(&prefix, |ranges| {
+    ///     Ok::<_, TiffError>(ranges.iter().map(|_| Vec::new()).collect())
+    /// });
+    /// # let _ = index;
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::open_with`].
+    pub fn open_blocking<F, E>(prefix: &[u8], fetch: F) -> Result<Self, E>
+    where
+        F: FnMut(Vec<Range<u64>>) -> Result<Vec<Vec<u8>>, E>,
+        E: From<TiffError>,
+    {
+        let mut buf = HeaderBuffer::new();
+        buf.insert(0, prefix);
+        buf.parse_blocking(&ParseLimits::default(), fetch)
+    }
+
     /// File byte order.
     #[inline]
     pub fn byte_order(&self) -> ByteOrder {
