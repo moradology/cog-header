@@ -493,6 +493,7 @@ fn geo_key_short(
     count: u16,
     val_or_offset: u16,
     raw_keys: &[u16],
+    values_start: usize,
 ) -> Result<u16, TiffError> {
     if count != 1 {
         return Err(TiffError::Corrupt {
@@ -507,6 +508,7 @@ fn geo_key_short(
     if tiff_tag_loc == TAG_GEO_KEY_DIRECTORY {
         return raw_keys
             .get(val_or_offset as usize)
+            .filter(|_| val_or_offset as usize >= values_start)
             .copied()
             .ok_or(TiffError::Corrupt {
                 what: "SHORT GeoKey offset out of bounds of GeoKeyDirectory",
@@ -613,7 +615,8 @@ fn parse_geo_keys(
         let count = entry[2];
         let val_or_offset = entry[3];
 
-        let get_short = || geo_key_short(tiff_tag_loc, count, val_or_offset, raw_keys);
+        let get_short =
+            || geo_key_short(tiff_tag_loc, count, val_or_offset, raw_keys, required_len);
         let get_double = || geo_key_double(tiff_tag_loc, count, val_or_offset, double_params);
         let get_ascii = || geo_key_ascii(tiff_tag_loc, count, val_or_offset, ascii_params);
 
@@ -1416,6 +1419,18 @@ struct ResolvedBlockTable {
     tiles: Box<[TileEntry]>,
 }
 
+fn allocate_tile_table(count: u64) -> Result<Vec<TileEntry>, TiffError> {
+    let max = (isize::MAX as usize / size_of::<TileEntry>()) as u64;
+    if count > max {
+        return Err(TiffError::limit("max_tile_entries", count, max));
+    }
+    let mut tiles = Vec::new();
+    tiles
+        .try_reserve_exact(count as usize)
+        .map_err(|_| TiffError::limit("tile_table_allocation", count, tiles.capacity() as u64))?;
+    Ok(tiles)
+}
+
 /// Pick the tile or strip table (tiles win when `TileWidth`/`TileLength` are set), check it
 /// covers the grid, and decode offsets + byte counts directly into `Box<[TileEntry]>`.
 /// `Ok(None)`: no complete table.
@@ -1462,9 +1477,8 @@ fn resolve_ifd_block_table(
     if offsets.count < expected || byte_counts.count < expected {
         return Err(TiffError::corrupt(short_err));
     }
-    let count = expected as usize;
-    let mut tiles = Vec::with_capacity(count);
-    for i in 0..count {
+    let mut tiles = allocate_tile_table(expected)?;
+    for i in 0..expected as usize {
         let offset = offsets.decode_u64(bo, i);
         let len = byte_counts.decode_u32(bo, i)?;
         if len > 0 && offset.checked_add(u64::from(len)).is_none() {

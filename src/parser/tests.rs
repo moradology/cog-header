@@ -2719,6 +2719,28 @@ fn parse_geo_keys_validates_directory_length_and_scalar_counts() {
 }
 
 #[test]
+fn tile_table_rejects_capacity_above_isize_max_bytes() {
+    let count = isize::MAX as u64 / size_of::<TileEntry>() as u64 + 1;
+    let err = allocate_tile_table(count).unwrap_err();
+    assert!(is_limit(&err, "max_tile_entries"));
+}
+
+#[test]
+fn geo_key_short_rejects_offsets_into_header_and_entries() {
+    // Offset 3 would interpret the key count as PixelIsPoint.
+    for offset in [3, 7, 11] {
+        let keys = [1, 1, 1, 2, 1024, 0, 1, 2, 1025, 34735, 1, offset];
+        assert!(matches!(
+            parse_geo_keys(&keys, &[], None),
+            Err(TiffError::Corrupt {
+                tag: Some(TAG_GEO_KEY_DIRECTORY),
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
 fn geo_key_short_accepts_spec_legal_geokeydirectory_location() {
     // GeoTIFF allows a SHORT GeoKey to store its value in GeoKeyDirectoryTag (34735)
     // indexed by val_or_offset. Here offset 8 holds EPSG:32610.
