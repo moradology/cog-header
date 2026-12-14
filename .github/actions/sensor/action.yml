@@ -27,5 +27,5 @@ runs:
           echo "CARGO_NET_GIT_FETCH_WITH_CLI=true"
           echo "GIT_CONFIG_COUNT=1"
           echo "GIT_CONFIG_KEY_0=url.file://$GITHUB_WORKSPACE/.ci-deps/pure-proj.insteadOf"
-          echo "GIT_CONFIG_VALUE_0=ssh://git@github.com/moradology/pure-proj.git"
+          echo "GIT_CONFIG_VALUE_0=https://github.com/moradology/pure-proj.git"
         } >> "$GITHUB_ENV"
