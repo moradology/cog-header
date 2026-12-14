@@ -13,10 +13,37 @@ use crate::geo::PixelTransform;
 
 /// Half-open byte range `[start, end)` in a file. `Copy`, unlike [`Range<u64>`]; convert with
 /// [`From`] when an API wants a `Range`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Eq)]
 pub struct ByteRange {
     start: u64,
     end: u64,
+    required_end: u64,
+}
+
+// Fetch hints do not change the identity of a file interval, including across a
+// Range<u64> round trip.
+impl PartialEq for ByteRange {
+    fn eq(&self, other: &Self) -> bool {
+        (self.start, self.end) == (other.start, other.end)
+    }
+}
+
+impl Ord for ByteRange {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        (self.start, self.end).cmp(&(other.start, other.end))
+    }
+}
+
+impl PartialOrd for ByteRange {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl core::hash::Hash for ByteRange {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        (self.start, self.end).hash(state);
+    }
 }
 
 impl ByteRange {
@@ -28,7 +55,11 @@ impl ByteRange {
     #[must_use]
     pub const fn from_start_end(start: u64, end: u64) -> Option<Self> {
         if start <= end {
-            Some(Self { start, end })
+            Some(Self {
+                start,
+                end,
+                required_end: end,
+            })
         } else {
             None
         }
@@ -39,7 +70,11 @@ impl ByteRange {
     #[must_use]
     pub const fn from_offset_len(offset: u64, len: u64) -> Option<Self> {
         match offset.checked_add(len) {
-            Some(end) => Some(Self { start: offset, end }),
+            Some(end) => Some(Self {
+                start: offset,
+                end,
+                required_end: end,
+            }),
             None => None,
         }
     }
@@ -54,6 +89,20 @@ impl ByteRange {
     #[inline]
     pub const fn end(self) -> u64 {
         self.end
+    }
+
+    /// Exclusive end of the required prefix. Equals [`Self::end`] except for
+    /// speculative IFD reads from [`crate::Parse::Incomplete`]. Converting to
+    /// [`Range<u64>`] preserves the requested bounds but discards this hint.
+    pub const fn required_end(self) -> u64 {
+        self.required_end
+    }
+
+    pub(crate) fn prefetch_to(self, end: u64) -> Self {
+        Self {
+            end: self.end.max(end),
+            ..self
+        }
     }
 
     /// Length in bytes.

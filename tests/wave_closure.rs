@@ -5,9 +5,9 @@ use std::ops::Range;
 fn assert_send<F: std::future::Future + Send>(_: F) {}
 
 /// Classic LE TIFF with `n` chained 1x1 strip IFDs (first = full-res, rest = reduced overviews).
-fn chained_tiff(n: usize) -> Vec<u8> {
+fn chained_tiff(n: usize, stride: usize) -> Vec<u8> {
     const ENTRIES: u16 = 10;
-    let ifd_len = 2 + ENTRIES as usize * 12 + 4;
+    let ifd_len = stride.max(2 + ENTRIES as usize * 12 + 4);
     let mut out = vec![b'I', b'I', 42, 0, 8, 0, 0, 0];
     for i in 0..n {
         let next = if i + 1 < n { 8 + (i + 1) * ifd_len } else { 0 } as u32;
@@ -38,6 +38,7 @@ fn chained_tiff(n: usize) -> Vec<u8> {
             out.extend(ent);
         }
         out.extend(next.to_le_bytes());
+        out.resize(8 + (i + 1) * ifd_len, 0);
     }
     out.push(0);
     out
@@ -60,7 +61,7 @@ fn serve(file: &[u8], rs: &[Range<u64>]) -> Vec<Vec<u8>> {
 
 #[test]
 fn small_chain_opens_in_expected_waves() {
-    let file = chained_tiff(5);
+    let file = chained_tiff(5, 0);
     let mut m = Mock::default();
     let idx = CogIndex::open_blocking(&file[..8], |rs| {
         m.waves += 1;
@@ -73,7 +74,7 @@ fn small_chain_opens_in_expected_waves() {
         "5 IFDs from 8-byte prefix: waves={} ranges={}",
         m.waves, m.ranges
     );
-    assert!(m.waves >= 5);
+    assert_eq!((m.waves, m.ranges), (1, 1));
     // full prefix => zero waves
     let mut m2 = Mock::default();
     CogIndex::open_blocking(&file, |rs| {
@@ -86,7 +87,7 @@ fn small_chain_opens_in_expected_waves() {
 
 #[test]
 fn hostile_chain_stops_at_max_rounds_blocking() {
-    let file = chained_tiff(250);
+    let file = chained_tiff(250, 1024);
     let mut waves = 0usize;
     let mut buf = HeaderBuffer::new();
     buf.insert(0, &file[..8]);
@@ -119,7 +120,7 @@ fn hostile_chain_stops_at_max_rounds_blocking() {
 
 #[test]
 fn async_open_with_is_send_and_enforces_rounds() {
-    let file = std::sync::Arc::new(chained_tiff(250));
+    let file = std::sync::Arc::new(chained_tiff(250, 1024));
     let f = file.clone();
     let prefix = file[..8].to_vec();
     let fut = CogIndex::open_with(&prefix, async |rs: Vec<Range<u64>>| {
@@ -152,7 +153,7 @@ fn async_open_with_is_send_and_enforces_rounds() {
 
 #[test]
 fn wrong_buffer_count_and_short_read_are_errors() {
-    let file = chained_tiff(3);
+    let file = chained_tiff(3, 0);
     let e = CogIndex::open_blocking(&file[..8], |_| Ok::<_, TiffError>(vec![])).unwrap_err();
     assert!(matches!(e, TiffError::Corrupt { .. }));
     let e = CogIndex::open_blocking(&file[..8], |rs| {

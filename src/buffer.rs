@@ -96,8 +96,10 @@ impl Default for ParseLimits {
 pub enum Parse<T> {
     /// Every needed byte was resident.
     Complete(T),
-    /// Fetch these ranges, [`HeaderBuffer::insert`] them, and parse again. Never empty; sorted,
+    /// Fetch these ranges, [`HeaderBuffer::insert_range`] them, and parse again. Never empty; sorted,
     /// disjoint, non-adjacent, and never overlapping bytes already in the buffer.
+    /// An IFD request may include up to 1 KiB starting at its entry count. A
+    /// response may stop at EOF after [`ByteRange::required_end`] is reached.
     Incomplete(Vec<ByteRange>),
 }
 
@@ -106,8 +108,8 @@ pub enum Parse<T> {
 /// Chunks are kept sorted and coalesced: inserting bytes that overlap or touch a resident chunk
 /// merges them, so a read spanning two fetches always resolves. Typical use: insert a
 /// speculative 16–128 KiB prefix at offset 0, then loop on [`Self::parse`], fetching whatever
-/// [`Parse::Incomplete`] asks for and inserting each response with [`Self::insert_range`] (which
-/// rejects short reads past EOF with [`TiffError::Truncated`] instead of looping forever).
+/// [`Parse::Incomplete`] asks for and inserting each response with [`Self::insert_range`]. Short responses
+/// signal EOF. Use [`Self::with_file_len`] to clamp requests when the file size is known.
 ///
 /// ```
 /// use cog_header::{HeaderBuffer, Parse, ParseLimits};
@@ -138,22 +140,38 @@ pub enum Parse<T> {
 pub struct HeaderBuffer {
     /// Sorted by offset; no two chunks overlap or touch; none is empty.
     chunks: Vec<(u64, Vec<u8>)>,
+    file_len: Option<u64>,
 }
 
 impl HeaderBuffer {
     /// An empty buffer.
     #[must_use]
     pub const fn new() -> Self {
-        Self { chunks: Vec::new() }
+        Self {
+            chunks: Vec::new(),
+            file_len: None,
+        }
+    }
+
+    /// An empty buffer with a known file length. Use this for readers that require
+    /// exact ranges. Requests stop at EOF and missing required bytes beyond it
+    /// produce [`TiffError::Truncated`].
+    #[must_use]
+    pub const fn with_file_len(file_len: u64) -> Self {
+        Self {
+            file_len: Some(file_len),
+            chunks: Vec::new(),
+        }
     }
 
     /// Add `bytes` read from file offset `offset`. Bytes already resident are kept (the file is
-    /// assumed immutable); bytes past `u64::MAX` are dropped.
+    /// assumed immutable); bytes past the known file length or `u64::MAX` are dropped.
     ///
     /// On 32-bit targets (such as `wasm32`), returns [`TiffError::Corrupt`] instead of truncating
     /// or panicking if coalescing adjacent chunks would span more than `isize::MAX` bytes.
     pub fn try_insert(&mut self, offset: u64, bytes: &[u8]) -> Result<(), TiffError> {
-        let max_len = usize::try_from(u64::MAX - offset).unwrap_or(usize::MAX);
+        let max_len = usize::try_from(self.file_len.unwrap_or(u64::MAX).saturating_sub(offset))
+            .unwrap_or(usize::MAX);
         let bytes = &bytes[..bytes.len().min(max_len)];
         if bytes.is_empty() {
             return Ok(());
@@ -216,7 +234,7 @@ impl HeaderBuffer {
     }
 
     /// Add `bytes` read from file offset `offset`. Bytes already resident are kept (the file is
-    /// assumed immutable); bytes past `u64::MAX` are dropped.
+    /// assumed immutable); bytes past the known file length or `u64::MAX` are dropped.
     pub fn insert(&mut self, offset: u64, bytes: &[u8]) {
         let _ = self.try_insert(offset, bytes);
     }
@@ -227,7 +245,8 @@ impl HeaderBuffer {
     /// On 32-bit targets (such as `wasm32`), returns [`TiffError::Corrupt`] instead of truncating
     /// or panicking if coalescing adjacent chunks would span more than `isize::MAX` bytes.
     pub fn try_insert_owned(&mut self, offset: u64, mut bytes: Vec<u8>) -> Result<(), TiffError> {
-        let max_len = usize::try_from(u64::MAX - offset).unwrap_or(usize::MAX);
+        let max_len = usize::try_from(self.file_len.unwrap_or(u64::MAX).saturating_sub(offset))
+            .unwrap_or(usize::MAX);
         if bytes.len() > max_len {
             bytes.truncate(max_len);
         }
@@ -252,25 +271,22 @@ impl HeaderBuffer {
         let _ = self.try_insert_owned(offset, bytes);
     }
 
-    /// Insert `bytes` fetched for `range`, rejecting short reads with [`TiffError::Truncated`].
+    /// Insert a response starting at `range.start()`, caching any extra bytes too.
     ///
-    /// Use this for follow-up ranges returned by [`Self::parse`] so a truncated remote file
-    /// errors cleanly instead of requesting the same range forever. Any extra bytes beyond
-    /// `range.len()` (e.g. from rounded-up prefetches starting at `range.start()`) are also
-    /// cached.
+    /// Pass the original range from [`Parse::Incomplete`]. A short response signals
+    /// EOF and is accepted only for a speculative suffix. The next [`Self::parse`]
+    /// checks the actual IFD size against that EOF. For partial transport reads
+    /// that do not signify EOF, use [`Self::try_insert`] instead.
     ///
     /// # Errors
     ///
-    /// [`TiffError::Truncated`] if `(bytes.len() as u64) < range.len()`; [`TiffError::Corrupt`]
-    /// if coalescing would overflow addressable memory on 32-bit targets.
+    /// [`TiffError::Truncated`] if required bytes are missing or the response ends
+    /// before a known file end, or [`TiffError::Corrupt`] on coalescing overflow.
     pub fn insert_range(&mut self, range: ByteRange, bytes: &[u8]) -> Result<(), TiffError> {
-        if (bytes.len() as u64) < range.len() {
-            return Err(TiffError::Truncated {
-                required: range.end(),
-                available: range.start().saturating_add(bytes.len() as u64),
-            });
-        }
-        self.try_insert(range.start(), bytes)
+        let file_len = self.response_file_len(range, bytes.len())?;
+        self.try_insert(range.start(), bytes)?;
+        self.file_len = file_len;
+        Ok(())
     }
 
     /// Owned equivalent of [`Self::insert_range`], avoiding a copy when the new chunk is
@@ -278,20 +294,35 @@ impl HeaderBuffer {
     ///
     /// # Errors
     ///
-    /// [`TiffError::Truncated`] if `(bytes.len() as u64) < range.len()`; [`TiffError::Corrupt`]
-    /// if coalescing would overflow addressable memory on 32-bit targets.
+    /// Same as [`Self::insert_range`].
     pub fn insert_range_owned(
         &mut self,
         range: ByteRange,
         bytes: Vec<u8>,
     ) -> Result<(), TiffError> {
-        if (bytes.len() as u64) < range.len() {
+        let file_len = self.response_file_len(range, bytes.len())?;
+        self.try_insert_owned(range.start(), bytes)?;
+        self.file_len = file_len;
+        Ok(())
+    }
+
+    fn response_file_len(&self, range: ByteRange, len: usize) -> Result<Option<u64>, TiffError> {
+        let available = range.start().saturating_add(len as u64);
+        if available >= range.end() {
+            return Ok(self.file_len);
+        }
+        let required = if self.file_len.is_some() {
+            range.end()
+        } else {
+            range.required_end()
+        };
+        if available < required {
             return Err(TiffError::Truncated {
-                required: range.end(),
-                available: range.start().saturating_add(bytes.len() as u64),
+                required,
+                available,
             });
         }
-        self.try_insert_owned(range.start(), bytes)
+        Ok(Some(available))
     }
 
     /// Return the contiguous resident slice covering `range`, or `None` if any byte in `range` is
@@ -358,11 +389,25 @@ impl HeaderBuffer {
     ///
     /// # Errors
     ///
-    /// Any [`TiffError`] the resident bytes prove; never [`TiffError::Truncated`].
+    /// Any [`TiffError`] the resident bytes prove, including [`TiffError::Truncated`]
+    /// if a required byte lies beyond a supplied or inferred file length.
     pub fn parse(&self, limits: &ParseLimits) -> Result<Parse<CogIndex>, TiffError> {
         Ok(match crate::parser::parse_sparse(&self.chunks, limits)? {
             Ok(index) => Parse::Complete(index),
-            Err(missing) => Parse::Incomplete(self.subtract_resident(missing)),
+            Err(missing) => {
+                if let Some(available) = self.file_len
+                    && let Some(required) = missing
+                        .iter()
+                        .map(|r| r.required_end())
+                        .find(|&end| end > available)
+                {
+                    return Err(TiffError::Truncated {
+                        required,
+                        available,
+                    });
+                }
+                Parse::Incomplete(self.subtract_resident(missing))
+            }
         })
     }
 
@@ -370,7 +415,8 @@ impl HeaderBuffer {
     ///
     /// Each time the parser reports [`Parse::Incomplete`], `fetch` is called once with **all**
     /// missing ranges (one wave = one round trip) and must return one buffer per range, in the
-    /// same order. Short reads become [`TiffError::Truncated`]. At most
+    /// same order. Return the available prefix for requests crossing EOF. Missing
+    /// required bytes produce [`TiffError::Truncated`]. At most
     /// [`ParseLimits::max_rounds`] waves are issued; exceeding it yields
     /// [`TiffError::LimitExceeded`] (`limit: "max_rounds"`).
     ///
@@ -431,7 +477,7 @@ impl HeaderBuffer {
 
     /// Blocking twin of [`Self::parse_with`], for synchronous readers (files, `pread`, blocking
     /// HTTP). `fetch` receives all missing ranges for one wave and returns one buffer per
-    /// range, in order. Honors [`ParseLimits::max_rounds`].
+    /// range, in order, shortened only at EOF. Honors [`ParseLimits::max_rounds`].
     ///
     /// ```no_run
     /// use cog_header::{HeaderBuffer, ParseLimits, TiffError};
@@ -508,8 +554,12 @@ impl HeaderBuffer {
         let first = self
             .chunks
             .partition_point(|(base, data)| base + data.len() as u64 <= cur);
+        // Stop speculative reads at the first resident byte after the count.
+        // Never request a separate gap just to fill optional padding.
+        let mut end = range.end().min(self.file_len.unwrap_or(u64::MAX));
         for (base, data) in &self.chunks[first..] {
-            if *base >= range.end() {
+            if *base >= range.required_end() {
+                end = end.min(*base);
                 break;
             }
             if *base > cur {
@@ -517,8 +567,10 @@ impl HeaderBuffer {
             }
             cur = cur.max(base + data.len() as u64);
         }
-        if cur < range.end() {
-            out.extend(ByteRange::from_start_end(cur, range.end()));
+        if cur < range.required_end() {
+            out.extend(
+                ByteRange::from_start_end(cur, range.required_end()).map(|r| r.prefetch_to(end)),
+            );
         }
     }
 
@@ -533,10 +585,11 @@ impl HeaderBuffer {
         for r in out {
             match merged.last_mut() {
                 Some(last) if r.start() <= last.end() => {
-                    if let Some(joined) =
-                        ByteRange::from_start_end(last.start(), last.end().max(r.end()))
-                    {
-                        *last = joined;
+                    if let Some(joined) = ByteRange::from_start_end(
+                        last.start(),
+                        last.required_end().max(r.required_end()),
+                    ) {
+                        *last = joined.prefetch_to(last.end().max(r.end()));
                     }
                 }
                 _ => merged.push(r),
@@ -630,6 +683,25 @@ mod tests {
         b.insert(30, &[0; 10]);
         let got = b.subtract_resident(vec![r(5, 45), r(0, 3), r(2, 6), r(12, 18)]);
         assert_eq!(got, vec![r(0, 10), r(20, 30), r(40, 45)]);
+    }
+
+    #[test]
+    fn prefetch_stops_at_resident_bytes_and_preserves_merged_requirements() {
+        let mut buf = HeaderBuffer::new();
+        buf.insert(100, &[1]);
+        buf.insert(200, &[2]);
+        let requests = buf.subtract_resident(vec![r(100, 102).prefetch_to(1124), r(130, 150)]);
+        assert_eq!(requests, [r(101, 200)]);
+        let request = requests[0];
+        assert_eq!(request.required_end(), 150);
+        assert!(matches!(
+            buf.insert_range_owned(request, vec![0; 48]),
+            Err(TiffError::Truncated {
+                required: 150,
+                available: 149
+            })
+        ));
+        assert_eq!(buf.resident_len(), 2);
     }
 
     #[test]

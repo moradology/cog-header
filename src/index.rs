@@ -280,6 +280,9 @@ impl CogIndex {
     /// plus an async *wave closure*: `fetch` receives every range the parser needs in one
     /// `Vec<Range<u64>>` and returns one buffer per range, in order.
     ///
+    /// IFD requests may extend past EOF. Return the available bytes in that case,
+    /// or use [`HeaderBuffer::with_file_len`] to bound requests before fetching.
+    ///
     /// Bounded by the default [`ParseLimits`], including [`ParseLimits::max_rounds`] (64); use
     /// [`HeaderBuffer::parse_with`] to customize limits.
     ///
