@@ -8,9 +8,9 @@ use crate::prelude::*;
 
 use crate::error::TiffError;
 
-use pure_proj_sensor::normalized as geometry;
+use pure_proj_sensor::{self as geometry, InversionPolicy};
 
-pub use pure_proj_core::{GeoKeys, normalized::Affine2D};
+pub use pure_proj_core::{Affine2D, GeoKeys};
 
 /// Order of a nonlinear [`GcpPoly`] warp (order-1 fits are represented as exact affines).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -177,13 +177,14 @@ impl GcpPoly {
 /// assert!((x - 15.0).abs() < 1e-9 && (y - 45.0).abs() < 1e-9);
 /// ```
 pub fn fit_gcps(tiepoints: &[f64], pixel_is_point: bool) -> Option<GcpFit> {
-    let fit = geometry::fit_gcps(tiepoints, pixel_is_point).ok()?;
+    let fit =
+        geometry::fit_gcps_with(tiepoints, pixel_is_point, InversionPolicy::Normalized).ok()?;
     let residual_px = fit.residual_px();
     let (affine, poly) = fit.into_parts();
     Some(GcpFit {
         transform: PixelTransform {
             affine,
-            inverse: affine.invert()?,
+            inverse: affine.invert_normalized()?,
             poly: poly.map(|p| Box::new(GcpPoly(p))),
         },
         residual_px,
@@ -204,7 +205,7 @@ impl PixelTransform {
     #[inline]
     #[must_use]
     pub fn from_affine(affine: Affine2D) -> Option<Self> {
-        let inverse = affine.invert()?;
+        let inverse = affine.invert_normalized()?;
         Some(Self {
             affine,
             inverse,
@@ -380,23 +381,27 @@ impl Rpc {
     /// [`TiffError::InvalidRpc`] when a value is non-finite, a scale is zero, a denominator
     /// polynomial is identically zero, or the tangent affine at the model origin is singular.
     pub fn new(coeffs: RpcCoeffs) -> Result<Self, TiffError> {
-        let tangent = coeffs.sensor().validate_and_tangent().map_err(|err| {
-            TiffError::invalid_rpc(match err {
-                pure_proj_sensor::RpcError::NonFiniteParameter => {
-                    "non-finite offset, scale, or error value"
-                }
-                pure_proj_sensor::RpcError::ZeroScale => "scale factor is zero",
-                pure_proj_sensor::RpcError::NonFiniteCoefficient => {
-                    "non-finite polynomial coefficient"
-                }
-                pure_proj_sensor::RpcError::ZeroDenominator => {
-                    "denominator polynomial is identically zero"
-                }
-                pure_proj_sensor::RpcError::SingularTangent => {
-                    "tangent affine at model origin is singular"
-                }
-            })
-        })?;
+        let tangent = coeffs
+            .sensor()
+            .validate_and_tangent_with(InversionPolicy::Normalized)
+            .map_err(|err| {
+                TiffError::invalid_rpc(match err {
+                    pure_proj_sensor::RpcError::NonFiniteParameter => {
+                        "non-finite offset, scale, or error value"
+                    }
+                    pure_proj_sensor::RpcError::ZeroScale => "scale factor is zero",
+                    pure_proj_sensor::RpcError::NonFiniteCoefficient => {
+                        "non-finite polynomial coefficient"
+                    }
+                    pure_proj_sensor::RpcError::ZeroDenominator => {
+                        "denominator polynomial is identically zero"
+                    }
+                    pure_proj_sensor::RpcError::SingularTangent => {
+                        "tangent affine at model origin is singular"
+                    }
+                    _ => err.message(),
+                })
+            })?;
         Ok(Self { coeffs, tangent })
     }
 
@@ -541,12 +546,11 @@ mod tests {
             f: -20.0,
         };
         let inv = tiny
-            .invert()
+            .invert_normalized()
             .expect("well-conditioned 1e-16 diagonal must invert");
         assert!((inv.a - 1e16).abs() / 1e16 < 1e-12);
         assert!((inv.e - 1e16).abs() / 1e16 < 1e-12);
-        assert!(tiny.same_basis(&tiny, 0.0));
-        assert!(tiny.matches_grid(&tiny, 0.0));
+        assert!(PixelTransform::from_affine(tiny).is_some());
 
         let huge = Affine2D {
             a: 1e160,
@@ -557,11 +561,11 @@ mod tests {
             f: 0.0,
         };
         let inv_huge = huge
-            .invert()
+            .invert_normalized()
             .expect("well-conditioned 1e160 diagonal must invert");
         assert!((inv_huge.a - 1e-160).abs() / 1e-160 < 1e-12);
         assert!((inv_huge.e - 1e-160).abs() / 1e-160 < 1e-12);
-        assert!(huge.same_basis(&huge, 1e-12));
+        assert!(PixelTransform::from_affine(huge).is_some());
 
         // Truly singular matrices must still be rejected at any scale.
         let singular_tiny = Affine2D {
@@ -572,8 +576,8 @@ mod tests {
             e: 1e-16,
             f: 0.0,
         };
-        assert!(singular_tiny.invert().is_none());
-        assert!(!singular_tiny.same_basis(&singular_tiny, 0.0));
+        assert!(singular_tiny.invert_normalized().is_none());
+        assert!(PixelTransform::from_affine(singular_tiny).is_none());
 
         let zero = Affine2D {
             a: 0.0,
@@ -583,6 +587,7 @@ mod tests {
             e: 0.0,
             f: 2.0,
         };
-        assert!(zero.invert().is_none());
+        assert!(zero.invert_normalized().is_none());
+        assert!(PixelTransform::from_affine(zero).is_none());
     }
 }
