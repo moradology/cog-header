@@ -1,9 +1,5 @@
 name: Fetch raster geometry
-description: Resolve the private Git revision without persisting the checkout token.
-inputs:
-  token:
-    description: Contents read access to pure-proj
-    required: true
+description: Check out the pinned pure-proj revision for pre-release cargo package verification.
 runs:
   using: composite
   steps:
@@ -12,20 +8,5 @@ runs:
       run: |
         rev=$(sed -n 's/^pure-proj-sensor = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
         [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
-        echo "rev=$rev" >> "$GITHUB_OUTPUT"
-    - uses: actions/checkout@v4
-      with:
-        repository: moradology/pure-proj
-        ref: ${{ steps.sensor.outputs.rev }}
-        path: .ci-deps/pure-proj
-        token: ${{ inputs.token }}
-        persist-credentials: false
-        fetch-depth: 0
-    - shell: bash
-      run: |
-        {
-          echo "CARGO_NET_GIT_FETCH_WITH_CLI=true"
-          echo "GIT_CONFIG_COUNT=1"
-          echo "GIT_CONFIG_KEY_0=url.file://$GITHUB_WORKSPACE/.ci-deps/pure-proj.insteadOf"
-          echo "GIT_CONFIG_VALUE_0=https://github.com/moradology/pure-proj.git"
-        } >> "$GITHUB_ENV"
+        git clone --filter=blob:none --no-checkout https://github.com/moradology/pure-proj.git .ci-deps/pure-proj
+        git -C .ci-deps/pure-proj checkout "$rev"
