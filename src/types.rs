@@ -871,36 +871,8 @@ impl MaskBlockLayout {
     }
 }
 
-/// One entry of a block table (`TileOffsets`/`TileByteCounts` or the strip equivalents); `len
-/// == 0` is a sparse block. The parser guarantees `offset + len` fits in `u64` when `len > 0`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TileEntry {
-    pub(crate) offset: u64,
-    pub(crate) len: u32,
-}
-
-impl TileEntry {
-    #[inline]
-    fn location(self) -> Result<TileLocation, TiffError> {
-        if self.len == 0 {
-            return Ok(TileLocation::Sparse);
-        }
-        ByteRange::from_offset_len(self.offset, u64::from(self.len))
-            .map(TileLocation::Data)
-            .ok_or(TiffError::corrupt("tile byte range overflows u64"))
-    }
-
-    #[inline]
-    fn to_location(self) -> TileLocation {
-        if self.len == 0 {
-            return TileLocation::Sparse;
-        }
-        match ByteRange::from_offset_len(self.offset, u64::from(self.len)) {
-            Some(r) => TileLocation::Data(r),
-            None => TileLocation::Sparse,
-        }
-    }
-}
+mod tile_table;
+pub use tile_table::{TileTable, TileTableSummary};
 
 /// Rows actually stored in block row `ty` (shorter for the last strip; tiles are padded;
 /// `0` when `ty >= tiles_down`).
@@ -933,10 +905,49 @@ pub struct MaskIfd {
     pub(crate) tiles_across: u32,
     pub(crate) tiles_down: u32,
     pub(crate) layout: MaskBlockLayout,
-    pub(crate) tiles: Box<[TileEntry]>,
+    pub(crate) tiles: TileTable,
+}
+
+/// Owned fields returned by [`MaskIfd::into_full_parts`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct MaskIfdParts {
+    /// File offset of the IFD.
+    pub offset: u64,
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Block columns per plane.
+    pub tiles_across: u32,
+    /// Block rows per plane.
+    pub tiles_down: u32,
+    /// Decoder layout.
+    pub layout: MaskBlockLayout,
+    /// All stored blocks in TIFF order.
+    pub tile_table: TileTable,
 }
 
 impl MaskIfd {
+    /// Borrow the validated block arrays and their summary.
+    pub fn tile_table(&self) -> &TileTable {
+        &self.tiles
+    }
+
+    /// Transfer all fields, including the tile table, without cloning.
+    #[must_use]
+    pub fn into_full_parts(self) -> MaskIfdParts {
+        MaskIfdParts {
+            offset: self.offset,
+            width: self.width,
+            height: self.height,
+            tiles_across: self.tiles_across,
+            tiles_down: self.tiles_down,
+            layout: self.layout,
+            tile_table: self.tiles,
+        }
+    }
+
     /// File offset of this IFD.
     #[inline]
     pub fn offset(&self) -> u64 {
@@ -1003,7 +1014,7 @@ impl MaskIfd {
         &self,
     ) -> impl ExactSizeIterator<Item = TileLocation> + DoubleEndedIterator + FusedIterator + '_
     {
-        self.tiles.iter().copied().map(TileEntry::to_location)
+        self.tiles.locations()
     }
 }
 
@@ -1017,12 +1028,57 @@ pub struct Ifd {
     pub(crate) tiles_down: u32,
     pub(crate) layout: BlockLayout,
     /// Chunky: `tiles_across * tiles_down` entries; planar: that many per band, band-major.
-    pub(crate) tiles: Box<[TileEntry]>,
+    pub(crate) tiles: TileTable,
     pub(crate) transform: Option<PixelTransform>,
     pub(crate) mask: Option<Box<MaskIfd>>,
 }
 
+/// Owned fields returned by [`Ifd::into_full_parts`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct IfdParts {
+    /// File offset of the IFD.
+    pub offset: u64,
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Block columns per plane.
+    pub tiles_across: u32,
+    /// Block rows per plane.
+    pub tiles_down: u32,
+    /// Decoder layout.
+    pub layout: BlockLayout,
+    /// All stored blocks in TIFF order.
+    pub tile_table: TileTable,
+    /// Pixel ↔ CRS transform, if available.
+    pub transform: Option<PixelTransform>,
+    /// Attached internal transparency mask, if present.
+    pub mask: Option<MaskIfd>,
+}
+
 impl Ifd {
+    /// Borrow the validated block arrays and their summary.
+    pub fn tile_table(&self) -> &TileTable {
+        &self.tiles
+    }
+
+    /// Transfer all fields, including the tile table, without cloning.
+    #[must_use]
+    pub fn into_full_parts(self) -> IfdParts {
+        IfdParts {
+            offset: self.offset,
+            width: self.width,
+            height: self.height,
+            tiles_across: self.tiles_across,
+            tiles_down: self.tiles_down,
+            layout: self.layout,
+            tile_table: self.tiles,
+            transform: self.transform,
+            mask: self.mask.map(|m| *m),
+        }
+    }
+
     /// File offset of this IFD.
     #[inline]
     pub fn offset(&self) -> u64 {
@@ -1154,7 +1210,7 @@ impl Ifd {
         &self,
     ) -> impl ExactSizeIterator<Item = TileLocation> + DoubleEndedIterator + FusedIterator + '_
     {
-        self.tiles.iter().copied().map(TileEntry::to_location)
+        self.tiles.locations()
     }
 
     /// Linear index into `tiles` with checked arithmetic (no bounds check).
@@ -1178,8 +1234,7 @@ impl Ifd {
     /// budget at parse time; the mask is charged separately).
     pub(crate) fn retained_bytes(&self) -> usize {
         self.tiles
-            .len()
-            .saturating_mul(core::mem::size_of::<TileEntry>())
+            .retained_bytes()
             .saturating_add(
                 self.layout
                     .extra_samples

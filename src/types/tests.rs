@@ -294,16 +294,8 @@ fn byte_range_invariants() {
 
 #[test]
 fn tile_byte_range_overflow_is_an_error_not_a_panic() {
-    let ifd = sample_ifd(
-        PlanarConfig::Chunky,
-        1,
-        vec![100, 0, u64::MAX - 4, 500],
-        vec![64, 0, 16, 128],
-    );
-    assert_eq!(ifd.tile(0, 0, 0).unwrap(), data(100, 64));
-    assert_eq!(ifd.tile(1, 0, 0).unwrap(), TileLocation::Sparse);
     assert!(matches!(
-        ifd.tile(0, 1, 0),
+        TileTable::try_from_fn(1, |_| Ok((u64::MAX - 4, 16))),
         Err(TiffError::Corrupt {
             what: "tile byte range overflows u64",
             ..
@@ -482,4 +474,43 @@ fn sample_type_row_bytes_handles_sub_byte_and_packed_boundaries() {
     assert_eq!(SampleType::Uint8.row_bytes(usize::MAX, 2), None);
     assert_eq!(SampleType::Uint16.row_bytes(usize::MAX, 1), None);
     assert_eq!(SampleType::Uint12.row_bytes(0, usize::MAX), Some(0));
+}
+
+#[test]
+fn tile_table_summary_handles_empty_sparse_and_unordered_ranges() {
+    let table = |entries: &[(u64, u32)]| {
+        TileTable::try_from_fn(entries.len() as u64, |i| Ok(entries[i])).unwrap()
+    };
+    let empty = table(&[]);
+    assert!(empty.is_empty());
+    assert_eq!(
+        empty.summary(),
+        TileTableSummary {
+            min_data_offset: None,
+            max_data_offset: None,
+            max_data_end: 0,
+            all_present: true,
+        }
+    );
+    let sparse = table(&[(999, 0), (u64::MAX, 0)]);
+    assert!(!sparse.is_empty());
+    assert_eq!(sparse.offsets(), &[0, 0]);
+    assert_eq!(
+        sparse.summary(),
+        TileTableSummary {
+            all_present: false,
+            ..empty.summary()
+        }
+    );
+
+    let dense = table(&[(100, 5), (0, 10), (50, 100)]);
+    assert_eq!(
+        dense.summary(),
+        TileTableSummary {
+            min_data_offset: Some(0),
+            max_data_offset: Some(100),
+            max_data_end: 150,
+            all_present: true,
+        }
+    );
 }

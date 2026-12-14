@@ -13,7 +13,7 @@ use crate::prelude::*;
 use crate::tags::*;
 use crate::types::{
     BlockLayout, ByteOrder, ByteRange, Chunking, Compression, Ifd, MaskBlockLayout, MaskIfd,
-    Photometric, PlanarConfig, Predictor, SampleType, TiffVariant, TileEntry, YCbCrParams,
+    Photometric, PlanarConfig, Predictor, SampleType, TiffVariant, TileTable, YCbCrParams,
 };
 
 // Structural sanity cap on SamplesPerPixel (not a ParseLimits budget).
@@ -310,7 +310,7 @@ impl TiffScalar for f64 {
 }
 
 /// Validated raw wire bytes of a TIFF integer array (`SHORT` / `LONG` / `IFD` / `LONG8` /
-/// `IFD8`), allowing block tables to be decoded directly into `Box<[TileEntry]>` without
+/// `IFD8`), allowing block tables to be decoded directly into `TileTable` without
 /// intermediate offset/count heap allocations.
 #[derive(Clone, Copy)]
 struct RawIntArray<'a> {
@@ -1416,23 +1416,11 @@ struct ResolvedBlockTable {
     tiles_across: u32,
     tiles_down: u32,
     chunking: Chunking,
-    tiles: Box<[TileEntry]>,
-}
-
-fn allocate_tile_table(count: u64) -> Result<Vec<TileEntry>, TiffError> {
-    let max = (isize::MAX as usize / size_of::<TileEntry>()) as u64;
-    if count > max {
-        return Err(TiffError::limit("max_tile_entries", count, max));
-    }
-    let mut tiles = Vec::new();
-    tiles
-        .try_reserve_exact(count as usize)
-        .map_err(|_| TiffError::limit("tile_table_allocation", count, tiles.capacity() as u64))?;
-    Ok(tiles)
+    tiles: TileTable,
 }
 
 /// Pick the tile or strip table (tiles win when `TileWidth`/`TileLength` are set), check it
-/// covers the grid, and decode offsets + byte counts directly into `Box<[TileEntry]>`.
+/// covers the grid, and decode offsets + byte counts directly into `TileTable`.
 /// `Ok(None)`: no complete table.
 fn resolve_ifd_block_table(
     raw: RawBlockTables<'_>,
@@ -1477,22 +1465,16 @@ fn resolve_ifd_block_table(
     if offsets.count < expected || byte_counts.count < expected {
         return Err(TiffError::corrupt(short_err));
     }
-    let mut tiles = allocate_tile_table(expected)?;
-    for i in 0..expected as usize {
-        let offset = offsets.decode_u64(bo, i);
-        let len = byte_counts.decode_u32(bo, i)?;
-        if len > 0 && offset.checked_add(u64::from(len)).is_none() {
-            return Err(TiffError::corrupt("tile byte range overflows u64"));
-        }
-        tiles.push(TileEntry { offset, len });
-    }
+    let tiles = TileTable::try_from_fn(expected, |i| {
+        Ok((offsets.decode_u64(bo, i), byte_counts.decode_u32(bo, i)?))
+    })?;
     Ok(Some(ResolvedBlockTable {
         block_width,
         block_height,
         tiles_across,
         tiles_down,
         chunking,
-        tiles: tiles.into_boxed_slice(),
+        tiles,
     }))
 }
 
@@ -1612,12 +1594,7 @@ fn try_build_mask_ifd(
     else {
         return Ok(None);
     };
-    state.charge_meta_bytes(
-        table
-            .tiles
-            .len()
-            .saturating_mul(core::mem::size_of::<TileEntry>()),
-    )?;
+    state.charge_meta_bytes(table.tiles.retained_bytes())?;
     Ok(Some(MaskIfd {
         offset: ifd_offset,
         width: raw.width,

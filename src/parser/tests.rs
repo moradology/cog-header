@@ -1797,7 +1797,7 @@ fn abbreviated_jpeg_tables_retained_bytes_match_metadata_budget_accounting() {
 
     let idx = parse_cog(&buf).expect("parse abbreviated JPEG TIFF");
     let ifd = idx.full_res();
-    let expected_retained = core::mem::size_of::<TileEntry>() // 1 tile
+    let expected_retained = TileTable::ENTRY_BYTES // 1 tile
         + core::mem::size_of::<u16>() // extra_samples
         + fake_tables.len(); // jpeg_tables, stored once
     assert_eq!(ifd.retained_bytes(), expected_retained);
@@ -2324,17 +2324,16 @@ fn retained_geo_citations_count_against_metadata_budget() {
 
 #[test]
 fn explicit_colormap_counts_against_metadata_budget() {
-    // Use 300 tiles so retained IFD bytes (300 * 16 = 4800) exceed parsed tag bytes (300 * 12 =
-    // 3600) by enough that total_meta_bytes (not parsed_tag_bytes) determines the minimum budget.
-    let base = crate::fixture::RawTiffBuilder::new(300, 1)
-        .tiled(1, 1)
-        .repeated_tile(vec![0u8], 300)
-        .build();
-    let with_cm = crate::fixture::RawTiffBuilder::new(300, 1)
-        .tiled(1, 1)
-        .repeated_tile(vec![0u8], 300)
-        .colormap(vec![0u16; 256 * 3])
-        .build();
+    // Retained per-band metadata makes the retained budget dominate even though
+    // the TIFF palette uses six bytes per entry and the decoded palette uses four.
+    let image = || {
+        crate::fixture::RawTiffBuilder::new(1, 1)
+            .bands(16)
+            .tiled(1, 1)
+            .pixels_bytes(vec![0; 16])
+    };
+    let base = image().build();
+    let with_cm = image().colormap(vec![0u16; 256 * 3]).build();
 
     let base_budget = min_budget(&base);
     let cm_budget = min_budget(&with_cm);
@@ -2371,10 +2370,10 @@ fn gcp_polynomials_on_overviews_count_against_metadata_budget() {
 
     let base_budget = min_budget(&one_ifd);
     let ovr_budget = min_budget(&with_ovr);
-    // Adding one single-tile overview adds one TileEntry plus one boxed GcpPoly.
+    // Adding one single-tile overview adds one tile plus one boxed GcpPoly.
     assert_eq!(
         ovr_budget - base_budget,
-        core::mem::size_of::<TileEntry>() + core::mem::size_of::<crate::geo::GcpPoly>()
+        TileTable::ENTRY_BYTES + core::mem::size_of::<crate::geo::GcpPoly>()
     );
     let err = parse_with_budget(&with_ovr, ovr_budget - 1).unwrap_err();
     assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
@@ -2720,8 +2719,8 @@ fn parse_geo_keys_validates_directory_length_and_scalar_counts() {
 
 #[test]
 fn tile_table_rejects_capacity_above_isize_max_bytes() {
-    let count = isize::MAX as u64 / size_of::<TileEntry>() as u64 + 1;
-    let err = allocate_tile_table(count).unwrap_err();
+    let count = isize::MAX as u64 / TileTable::ENTRY_BYTES as u64 + 1;
+    let err = TileTable::try_from_fn(count, |_| unreachable!()).unwrap_err();
     assert!(is_limit(&err, "max_tile_entries"));
 }
 
@@ -2917,4 +2916,70 @@ fn overlapping_ifds_hit_cumulative_entry_cap_quickly() {
     assert!(is_limit(&err, "max_total_ifd_entries"), "got {err:?}");
     assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn owned_tables_preserve_planar_order_and_mask_without_copying() {
+    use crate::{TileTableSummary, fixture::RawTiffBuilder};
+    let mask = RawTiffBuilder::new(2, 1)
+        .new_subfile_type(4)
+        .tiled(2, 1)
+        .pixels_bytes(vec![1, 1]);
+    let bytes = RawTiffBuilder::new(2, 1)
+        .bands(2)
+        .planar(2)
+        .tiled(1, 1)
+        .tiles_bytes(vec![vec![1], vec![], vec![2; 3], vec![3; 4]])
+        .page(mask)
+        .build();
+    let ifd = parse_cog(&bytes).unwrap().into_parts().full_res;
+    let table = ifd.tile_table();
+    assert_eq!(table.len(), 4);
+    let start = table.offsets()[0];
+    assert!(start > 0);
+    assert_eq!(table.offsets(), &[start, 0, start + 1, start + 4]);
+    assert_eq!(table.byte_counts(), &[1, 0, 3, 4]);
+    assert_eq!(
+        table.summary(),
+        TileTableSummary {
+            min_data_offset: Some(start),
+            max_data_offset: Some(start + 4),
+            max_data_end: start + 8,
+            all_present: false,
+        }
+    );
+    for (i, loc) in ifd.tiles().enumerate() {
+        let expected = if table.byte_counts()[i] == 0 {
+            TileLocation::Sparse
+        } else {
+            data(table.offsets()[i], u64::from(table.byte_counts()[i]))
+        };
+        assert_eq!(loc, expected);
+        assert_eq!(ifd.tile(i as u32 % 2, 0, i as u16 / 2).unwrap(), expected);
+    }
+    let pointers = |t: &TileTable| (t.offsets().as_ptr(), t.byte_counts().as_ptr());
+    let image_ptrs = pointers(table);
+    let mask = ifd.mask().unwrap();
+    let mask_ptrs = pointers(mask.tile_table());
+    let offset = mask.tile_table().offsets()[0];
+    assert_eq!(
+        mask.tile_table().summary(),
+        TileTableSummary {
+            min_data_offset: Some(offset),
+            max_data_offset: Some(offset),
+            max_data_end: offset + 2,
+            all_present: true,
+        }
+    );
+    assert_eq!(mask.tile(0, 0).unwrap(), data(offset, 2));
+    assert!(mask.tiles().eq([data(offset, 2)]));
+    let parts = ifd.into_full_parts();
+    let mask_parts = parts.mask.unwrap().into_full_parts();
+    for (table, ptrs) in [
+        (parts.tile_table, image_ptrs),
+        (mask_parts.tile_table, mask_ptrs),
+    ] {
+        let (offsets, counts) = table.into_arrays();
+        assert_eq!((offsets.as_ptr(), counts.as_ptr()), ptrs);
+    }
 }

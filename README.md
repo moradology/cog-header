@@ -41,6 +41,7 @@ let cog = CogIndex::open_with(&prefix, async |ranges| {
 
 - **Single-round batched metadata parsing:** `HeaderBuffer::parse` returns `Parse::Incomplete(ranges)` (every range knowable so far, none already resident), so IFD chains, GeoKeys, and tile tables are fetched in a few batched rounds. `open_with` / `open_blocking` drive that loop, bounded by `ParseLimits::max_rounds`. You keep the HTTP client, cache, and decoder.
 - **Unified strips and tiles:** one `tile(tx, ty, band)` API addresses both, with exact `ByteRange`s.
+- **Owned tile tables** — `ifd.tile_table().summary()` gives data bounds and density in constant time. Use `ifd.into_full_parts().tile_table.into_arrays()` to take the offsets and byte counts without copying. The same methods work on masks.
 - **Typed sparse tiles:** `TileLocation::Sparse` distinguishes absent tiles from data, instead of zero-length ranges.
 - **Georeferencing built in:** pixel↔CRS transforms, GCP fits, and RPC00B (tag 50844 and `.RPB` sidecars), plus GeoKeys, GDAL metadata, and `gtg` grids.
 
