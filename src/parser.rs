@@ -677,6 +677,10 @@ fn parse_ifd_entries(
         .checked_sub(ifd_offset)
         .and_then(|d| d.checked_add(next_ifd_size))
         .ok_or(TiffError::corrupt("IFD size overflow"))?;
+    // NOTE: the parser knows neither the file size nor whether a short read is EOF, and
+    // `HeaderBuffer::insert_range` rejects short reads, so this requests the exact IFD span
+    // (a second wave after the 2/8-byte entry count). Speculative over-fetch would need a
+    // file-size-aware API and EOF-tolerant insertion; see #78.
     let _ = r.need(ifd_offset, total_ifd_bytes)?;
 
     let mut entries = Vec::with_capacity(num_entries as usize);
@@ -1134,6 +1138,28 @@ fn decode_ifd_tags<'a>(
         }
     }
     Ok(raw)
+}
+
+/// Returns `Ok(true)` when the IFD has at most one `NewSubfileType` (absent means 0) with neither
+/// the reduced-resolution (1) nor transparency-mask (4) bit set.
+///
+/// Propagates `Err(range)` when an out-of-line `NewSubfileType` value is not yet resident so an
+/// incremental parse requests it instead of misclassifying the page. Anything unusual (duplicate
+/// tag, non-integer type, or out-of-range value) returns `Ok(false)` so the normal decode path
+/// decides.
+fn is_ignored_secondary_page(r: &Reader<'_>, entries: &[TagEntry]) -> Result<bool, ByteRange> {
+    let mut it = entries.iter().filter(|e| e.tag == TAG_NEW_SUBFILE_TYPE);
+    let Some(entry) = it.next() else {
+        return Ok(true);
+    };
+    if it.next().is_some() {
+        return Ok(false);
+    }
+    match entry.read_u64_scalar(r) {
+        Ok(v) => Ok(to_u32(v).is_ok_and(|v| (v & 5) == 0)),
+        Err(Fault::Missing(range)) => Err(range),
+        Err(Fault::Error(_)) => Ok(false),
+    }
 }
 
 fn decode_tag<'a>(
@@ -2100,6 +2126,20 @@ fn parse_inner(
                 total_entries,
                 limits.max_total_ifd_entries,
             ));
+        }
+
+        // Secondary full-resolution pages (neither overview bit 1 nor mask bit 4) are ignored by
+        // `finalize_single_ifd`; skip decoding them so their tile tables and predictor codes are
+        // never fetched, charged, or validated.
+        if !is_first_image_ifd {
+            match is_ignored_secondary_page(&reader, &entries) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(range) => {
+                    missing.push(range);
+                    continue;
+                }
+            }
         }
 
         let raw = decode_ifd_tags(
