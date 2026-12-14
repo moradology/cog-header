@@ -2672,3 +2672,39 @@ fn ycbcr_subsampling_non_short_gated_on_non_jpeg_ycbcr() {
         "expected Unsupported::YCbCr for non-JPEG YCbCr with non-SHORT YCbCrSubSampling, got {err:?}"
     );
 }
+
+#[test]
+fn overlapping_ifds_hit_cumulative_entry_cap_quickly() {
+    // A valid IFD 0 chains into a run of IFDs that each claim 65,535 entries yet start only
+    // 16 bytes after the previous one: a small file whose naive parse work is
+    // IFDs * 65,535 entries. IFD 1 pushes the running total past the cap before its tags are
+    // decoded.
+    const ENTRIES: usize = 65_535;
+    const STRIDE: usize = 16;
+    const N_IFDS: usize = 64;
+    let mut buf = build_minimal_tiff_with_tags(1, None);
+    let ifd0 = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+    let n0 = u16::from_le_bytes(buf[ifd0..ifd0 + 2].try_into().unwrap()) as usize;
+    let next0 = ifd0 + 2 + 12 * n0;
+    let base = buf.len().next_multiple_of(4);
+    buf.resize(base + STRIDE * N_IFDS + 2 + 12 * ENTRIES + 4, 0);
+    buf[next0..next0 + 4].copy_from_slice(&(base as u32).to_le_bytes());
+    for k in 0..N_IFDS {
+        let off = base + STRIDE * k;
+        buf[off..off + 2].copy_from_slice(&(ENTRIES as u16).to_le_bytes());
+        let next_pos = off + 2 + 12 * ENTRIES;
+        buf[next_pos..next_pos + 4].copy_from_slice(&((off + STRIDE) as u32).to_le_bytes());
+    }
+    assert!(buf.len() < 1 << 20, "hostile file stays under 1 MiB");
+
+    let start = std::time::Instant::now();
+    let mut limits = ParseLimits::default();
+    #[allow(clippy::field_reassign_with_default)]
+    {
+        limits.max_total_ifd_entries = ENTRIES as u64;
+    }
+    let err = parse_cog_with_limits(&buf, &limits).unwrap_err();
+    assert!(is_limit(&err, "max_total_ifd_entries"), "got {err:?}");
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}

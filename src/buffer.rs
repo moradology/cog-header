@@ -18,6 +18,8 @@ pub(crate) const DEFAULT_MAX_IFDS: usize = 4096;
 pub(crate) const DEFAULT_MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
 /// Default [`ParseLimits::max_ifd_entries`].
 pub(crate) const DEFAULT_MAX_IFD_ENTRIES: u64 = 65_536;
+/// Default [`ParseLimits::max_total_ifd_entries`].
+pub(crate) const DEFAULT_MAX_TOTAL_IFD_ENTRIES: u64 = 1 << 20;
 /// Default [`ParseLimits::max_tag_array_bytes`] (32 MiB).
 pub(crate) const DEFAULT_MAX_TAG_ARRAY_BYTES: u64 = 32 * 1024 * 1024;
 /// Default [`ParseLimits::max_jpeg_tables_bytes`] (64 KiB).
@@ -42,6 +44,10 @@ pub struct ParseLimits {
     /// Maximum number of directory entries in a single IFD.
     /// Default: 65,536.
     pub max_ifd_entries: u64,
+    /// Maximum cumulative number of directory entries across every IFD visited in one parse.
+    /// Overlapping IFDs can each claim `max_ifd_entries` entries from a few bytes of file, so
+    /// this bounds the CPU a hostile file can force. Default: 1,048,576.
+    pub max_total_ifd_entries: u64,
     /// Maximum wire or decoded byte size of a single tag array.
     /// Default: 32 MiB.
     pub max_tag_array_bytes: u64,
@@ -70,6 +76,7 @@ impl ParseLimits {
             max_ifds,
             max_metadata_bytes,
             max_ifd_entries: DEFAULT_MAX_IFD_ENTRIES,
+            max_total_ifd_entries: DEFAULT_MAX_TOTAL_IFD_ENTRIES,
             max_tag_array_bytes: DEFAULT_MAX_TAG_ARRAY_BYTES,
             max_jpeg_tables_bytes: DEFAULT_MAX_JPEG_TABLES_BYTES,
             max_rounds: DEFAULT_MAX_ROUNDS,
