@@ -1,13 +1,16 @@
 # `cog-header`
 
-**Zero-unsafe, sans-IO parser for Classic TIFF, BigTIFF, and Cloud Optimized GeoTIFF (COG) headers.** Reads IFDs, overviews, internal masks, GeoKeys, GCPs, GDAL metadata XML, PROJ GeoTIFF grids (`gtg`), and RPC00B (tag 50844 and `.RPB` sidecars), and tells you the exact byte range of every tile. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+A sans-IO parser for Classic TIFF, BigTIFF, and Cloud Optimized GeoTIFF (COG) headers. Give it header bytes; it returns a `CogIndex` with image layout, overviews, internal masks, GeoKeys, GCPs, GDAL metadata, PROJ GeoTIFF grids (`gtg`), RPC00B (tag 50844 and `.RPB` sidecars), and the exact byte range of every tile. It never performs I/O and never decodes pixels.
 
-Dependencies are `pure-proj-core`, `pure-proj-sensor` (requires read access to the private pure-proj repository until published), `thiserror` and `libm` (float math, used only without `std`). `unsafe_code` is forbidden. `no_std + alloc` with the default `std` feature disabled; builds for `wasm32-unknown-unknown`; MSRV 1.88. Not yet published to crates.io.
+Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-In 0.2, `cog_header::Affine2D` and `cog_header::GeoKeys` are re-exports
-from `pure-proj-core`. The affine uses the same normalized determinant
-threshold as before. Consumers depending on both packages can now pass
-their shared types directly when using the same revision.
+- **Safety:** `unsafe_code = "forbid"` (enforced via `[lints.rust]`).
+- **Targets:** `no_std + alloc` with the default `std` feature disabled; builds for `wasm32-unknown-unknown`.
+- **MSRV:** 1.88.
+- **Dependencies:** `pure-proj-core`, `pure-proj-sensor`, `thiserror`, and `libm` (float math, used only without `std`).
+- **Status:** not yet published to crates.io.
+
+In 0.2, `cog_header::Affine2D` and `cog_header::GeoKeys` are re-exports from `pure-proj-core`, so crates depending on both can pass these types directly when using the same revision.
 
 ## Why it exists
 
@@ -62,10 +65,6 @@ fn open(fetch: impl Fn(ByteRange) -> Vec<u8>) -> Result<CogIndex, TiffError> {
 
 **Header and metadata parser only.** No pixel codecs, no predictor math (see `tiff-predictor`), and no GeoTIFF writer. If you want to decode local TIFF images end to end, use `tiff`.
 
-## License
-
-[MIT](LICENSE)
-
 ## Fuzzing
 
 `fuzz/` is a standalone `cargo-fuzz` crate (not published) with two targets:
@@ -89,3 +88,7 @@ publishing. The job requires the independent comparison to pass and runs
 Keep reference versions pinned and inputs reproducible. When updating a
 reference, review fixture differences and document any tolerance or intentional
 deviation alongside the comparison.
+
+## License
+
+[MIT](LICENSE)
