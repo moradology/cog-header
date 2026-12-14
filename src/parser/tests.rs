@@ -1030,6 +1030,37 @@ fn multipage_tiff_ignores_non_overview_pages_and_keeps_ifd0_pinned() {
 }
 
 #[test]
+fn ignored_secondary_full_res_page_is_not_decoded_or_validated() {
+    use crate::fixture::RawTiffBuilder;
+    let page = |w: u32, st: Option<u32>, pred: Option<u16>| {
+        let mut b = RawTiffBuilder::new(w, w)
+            .bps(8)
+            .tiled(w, w)
+            .pixels_bytes(vec![0u8; (w * w) as usize]);
+        if let Some(st) = st {
+            b = b.new_subfile_type(st);
+        }
+        if let Some(p) = pred {
+            b = b.predictor(p);
+        }
+        b
+    };
+    for st in [None, Some(0), Some(2)] {
+        let tiff = page(256, None, None)
+            .page(page(64, st, Some(34892)))
+            .build();
+        let idx = parse_cog(&tiff).expect("ignored page must not fail the parse");
+        assert_eq!(idx.levels().len(), 1);
+        assert_eq!((idx.full_res().width, idx.full_res().height), (256, 256));
+    }
+    // The same unsupported predictor on an overview page is still rejected.
+    let tiff = page(256, None, None)
+        .page(page(64, Some(1), Some(34892)))
+        .build();
+    assert!(parse_cog(&tiff).is_err());
+}
+
+#[test]
 fn anisotropic_overviews_are_invariant_to_ifd_order() {
     use crate::fixture::RawTiffBuilder;
 

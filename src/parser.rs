@@ -677,6 +677,10 @@ fn parse_ifd_entries(
         .checked_sub(ifd_offset)
         .and_then(|d| d.checked_add(next_ifd_size))
         .ok_or(TiffError::corrupt("IFD size overflow"))?;
+    // NOTE: the parser knows neither the file size nor whether a short read is EOF, and
+    // `HeaderBuffer::insert_range` rejects short reads, so this requests the exact IFD span
+    // (a second wave after the 2/8-byte entry count). Speculative over-fetch would need a
+    // file-size-aware API and EOF-tolerant insertion; see #78.
     let _ = r.need(ifd_offset, total_ifd_bytes)?;
 
     let mut entries = Vec::with_capacity(num_entries as usize);
@@ -1134,6 +1138,23 @@ fn decode_ifd_tags<'a>(
         }
     }
     Ok(raw)
+}
+
+/// True when the IFD has at most one readable `NewSubfileType` (absent means 0) with neither the
+/// reduced-resolution (1) nor transparency-mask (4) bit set. Anything unusual (duplicate or
+/// unreadable value) returns false so the normal decode path decides.
+fn is_ignored_secondary_page(r: &Reader<'_>, entries: &[TagEntry]) -> bool {
+    let mut it = entries.iter().filter(|e| e.tag == TAG_NEW_SUBFILE_TYPE);
+    let Some(entry) = it.next() else {
+        return true;
+    };
+    if it.next().is_some() {
+        return false;
+    }
+    match entry.read_u64_scalar(r).ok().and_then(|v| to_u32(v).ok()) {
+        Some(v) => (v & 5) == 0,
+        None => false,
+    }
 }
 
 fn decode_tag<'a>(
@@ -2100,6 +2121,13 @@ fn parse_inner(
                 total_entries,
                 limits.max_total_ifd_entries,
             ));
+        }
+
+        // Secondary full-resolution pages (neither overview bit 1 nor mask bit 4) are ignored by
+        // `finalize_single_ifd`; skip decoding them so their tile tables and predictor codes are
+        // never fetched, charged, or validated.
+        if !state.ifds.is_empty() && is_ignored_secondary_page(&reader, &entries) {
+            continue;
         }
 
         let raw = decode_ifd_tags(
