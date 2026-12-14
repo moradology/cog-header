@@ -1140,20 +1140,25 @@ fn decode_ifd_tags<'a>(
     Ok(raw)
 }
 
-/// True when the IFD has at most one readable `NewSubfileType` (absent means 0) with neither the
-/// reduced-resolution (1) nor transparency-mask (4) bit set. Anything unusual (duplicate or
-/// unreadable value) returns false so the normal decode path decides.
-fn is_ignored_secondary_page(r: &Reader<'_>, entries: &[TagEntry]) -> bool {
+/// Returns `Ok(true)` when the IFD has at most one `NewSubfileType` (absent means 0) with neither
+/// the reduced-resolution (1) nor transparency-mask (4) bit set.
+///
+/// Propagates `Err(range)` when an out-of-line `NewSubfileType` value is not yet resident so an
+/// incremental parse requests it instead of misclassifying the page. Anything unusual (duplicate
+/// tag, non-integer type, or out-of-range value) returns `Ok(false)` so the normal decode path
+/// decides.
+fn is_ignored_secondary_page(r: &Reader<'_>, entries: &[TagEntry]) -> Result<bool, ByteRange> {
     let mut it = entries.iter().filter(|e| e.tag == TAG_NEW_SUBFILE_TYPE);
     let Some(entry) = it.next() else {
-        return true;
+        return Ok(true);
     };
     if it.next().is_some() {
-        return false;
+        return Ok(false);
     }
-    match entry.read_u64_scalar(r).ok().and_then(|v| to_u32(v).ok()) {
-        Some(v) => (v & 5) == 0,
-        None => false,
+    match entry.read_u64_scalar(r) {
+        Ok(v) => Ok(to_u32(v).is_ok_and(|v| (v & 5) == 0)),
+        Err(Fault::Missing(range)) => Err(range),
+        Err(Fault::Error(_)) => Ok(false),
     }
 }
 
@@ -2126,8 +2131,15 @@ fn parse_inner(
         // Secondary full-resolution pages (neither overview bit 1 nor mask bit 4) are ignored by
         // `finalize_single_ifd`; skip decoding them so their tile tables and predictor codes are
         // never fetched, charged, or validated.
-        if !is_first_image_ifd && is_ignored_secondary_page(&reader, &entries) {
-            continue;
+        if !is_first_image_ifd {
+            match is_ignored_secondary_page(&reader, &entries) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(range) => {
+                    missing.push(range);
+                    continue;
+                }
+            }
         }
 
         let raw = decode_ifd_tags(

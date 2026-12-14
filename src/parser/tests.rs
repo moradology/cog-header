@@ -1127,6 +1127,77 @@ fn ignored_secondary_page_with_corrupt_width_type_is_equivalent_incremental_and_
     }
 }
 
+/// Regression for the `sparse_equivalence` fuzz failure where a secondary IFD stores an
+/// out-of-line `NewSubfileType` (count > 1) and also has a corrupt `ImageWidth` type: an
+/// incremental parse must request the missing `NewSubfileType` bytes rather than swallowing
+/// `Fault::Missing` and rejecting the ignored page's other tags.
+#[test]
+fn ignored_secondary_page_with_out_of_line_subfile_type_is_equivalent_incremental_and_full() {
+    use crate::fixture::RawTiffBuilder;
+    let page = |w: u32, st: Option<u32>| {
+        let mut b = RawTiffBuilder::new(w, w)
+            .bps(8)
+            .tiled(w, w)
+            .pixels_bytes(vec![0u8; (w * w) as usize]);
+        if let Some(st) = st {
+            b = b.new_subfile_type(st);
+        }
+        b
+    };
+    let mut tiff = page(256, None).page(page(64, Some(0))).build();
+    let u16_at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+    let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+    assert_eq!(&tiff[..2], b"II");
+    let ifd0 = u32_at(&tiff, 4);
+    let n0 = u16_at(&tiff, ifd0);
+    let ifd1 = u32_at(&tiff, ifd0 + 2 + n0 * 12);
+    assert_ne!(ifd1, 0);
+
+    // Point tag 254 on the secondary page out-of-line to 4 appended zero bytes (count = 2),
+    // and corrupt tag 256's type to 12 (DOUBLE).
+    let hole_start = tiff.len();
+    tiff.extend_from_slice(&[0u8; 4]);
+    let hole_end = tiff.len();
+    let n1 = u16_at(&tiff, ifd1);
+    let (mut patched_254, mut patched_256) = (false, false);
+    for i in 0..n1 {
+        let e = ifd1 + 2 + i * 12;
+        match u16_at(&tiff, e) {
+            254 => {
+                tiff[e + 4..e + 8].copy_from_slice(&2u32.to_le_bytes());
+                tiff[e + 8..e + 12].copy_from_slice(&(hole_start as u32).to_le_bytes());
+                patched_254 = true;
+            }
+            256 => {
+                tiff[e + 2..e + 4].copy_from_slice(&12u16.to_le_bytes());
+                patched_256 = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(patched_254 && patched_256);
+
+    let full = parse_cog(&tiff).expect("ignored secondary page must not be validated");
+
+    let mut buf = HeaderBuffer::new();
+    buf.insert(0, &tiff[..hole_start]);
+    buf.insert(hole_end as u64, &tiff[hole_end..]);
+    match buf.parse(&ParseLimits::default()) {
+        Ok(Parse::Incomplete(ranges)) => {
+            assert_eq!(
+                ranges,
+                vec![ByteRange::from_offset_len(hole_start as u64, 4).unwrap()]
+            );
+        }
+        other => panic!("expected Incomplete requesting out-of-line NewSubfileType, got {other:?}"),
+    }
+    buf.insert(hole_start as u64, &tiff[hole_start..hole_end]);
+    match buf.parse(&ParseLimits::default()) {
+        Ok(Parse::Complete(idx)) => assert_eq!(idx, full),
+        other => panic!("incremental parse diverged from parse_cog: {other:?}"),
+    }
+}
+
 #[test]
 fn anisotropic_overviews_are_invariant_to_ifd_order() {
     use crate::fixture::RawTiffBuilder;
