@@ -2126,7 +2126,7 @@ fn parse_inner(
         // Secondary full-resolution pages (neither overview bit 1 nor mask bit 4) are ignored by
         // `finalize_single_ifd`; skip decoding them so their tile tables and predictor codes are
         // never fetched, charged, or validated.
-        if !state.ifds.is_empty() && is_ignored_secondary_page(&reader, &entries) {
+        if !is_first_image_ifd && is_ignored_secondary_page(&reader, &entries) {
             continue;
         }
 
