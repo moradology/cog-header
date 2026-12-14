@@ -665,6 +665,10 @@ fn read_typed_vec_handles_le_be_and_width_conversions() {
             ByteOrder::Little => b.extend_from_slice(&v.to_le_bytes()),
             ByteOrder::Big => b.extend_from_slice(&v.to_be_bytes()),
         };
+        let push_f32 = |b: &mut Vec<u8>, v: f32| match bo {
+            ByteOrder::Little => b.extend_from_slice(&v.to_le_bytes()),
+            ByteOrder::Big => b.extend_from_slice(&v.to_be_bytes()),
+        };
         let push_f64 = |b: &mut Vec<u8>, v: f64| match bo {
             ByteOrder::Little => b.extend_from_slice(&v.to_le_bytes()),
             ByteOrder::Big => b.extend_from_slice(&v.to_be_bytes()),
@@ -681,6 +685,10 @@ fn read_typed_vec_handles_le_be_and_width_conversions() {
         let off_u64 = raw.len() as u64;
         push_u64(&mut raw, 500);
         push_u64(&mut raw, u32::MAX as u64 + 1);
+
+        let off_f32 = raw.len() as u64;
+        push_f32(&mut raw, 1.5);
+        push_f32(&mut raw, -2.25);
 
         let off_f64 = raw.len() as u64;
         push_f64(&mut raw, 1.5);
@@ -743,6 +751,17 @@ fn read_typed_vec_handles_le_be_and_width_conversions() {
                 ..
             }))
         ));
+
+        let e_f32 = TagEntry {
+            tag: TAG_MODEL_PIXEL_SCALE,
+            ty: TYPE_FLOAT,
+            count: 2,
+            value_offset: off_f32,
+        };
+        assert_eq!(
+            e_f32.read_typed_vec::<f64>(&r, max_bytes).unwrap(),
+            vec![1.5, -2.25]
+        );
 
         let e_f64 = TagEntry {
             tag: TAG_MODEL_PIXEL_SCALE,

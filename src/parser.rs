@@ -280,18 +280,31 @@ impl TiffScalar for u64 {
 impl TiffScalar for f64 {
     fn wire_size(ty: u16) -> Result<u64, TiffError> {
         match ty {
+            TYPE_FLOAT => Ok(4),
             TYPE_DOUBLE => Ok(8),
-            _ => Err(TiffError::corrupt("expected DOUBLE array")),
+            _ => Err(TiffError::corrupt("expected FLOAT or DOUBLE array")),
         }
     }
 
     fn decode_slice(
-        _ty: u16,
+        ty: u16,
         bo: ByteOrder,
         bytes: &[u8],
         out: &mut Vec<Self>,
     ) -> Result<(), TiffError> {
-        decode_chunks(bytes, bo, f64::from_le_bytes, f64::from_be_bytes, out);
+        match ty {
+            TYPE_FLOAT => decode_chunks(
+                bytes,
+                bo,
+                |b| f32::from_le_bytes(b) as f64,
+                |b| f32::from_be_bytes(b) as f64,
+                out,
+            ),
+            TYPE_DOUBLE => {
+                decode_chunks(bytes, bo, f64::from_le_bytes, f64::from_be_bytes, out);
+            }
+            _ => unreachable!(),
+        }
         Ok(())
     }
 }
@@ -1319,7 +1332,7 @@ fn decode_tag<'a>(
         }
         TAG_RPC_COEFFICIENT if is_first_image_ifd => {
             raw.georef.rpc_present = true;
-            if entry.ty == TYPE_DOUBLE && entry.count == 92 {
+            if matches!(entry.ty, TYPE_DOUBLE | TYPE_FLOAT) && entry.count == 92 {
                 state.charge_tag(entry.count, 8)?;
                 raw.rpc_tag_doubles = Some(entry.read_typed_vec::<f64>(r, max_tag_bytes)?);
             }
@@ -1654,8 +1667,9 @@ fn resolve_sample_type(
     }
 }
 
-/// The full-resolution transform: decode GeoKeys, then try `ModelTransformation`, scale +
-/// tiepoint, GCPs, and finally the RPC tangent. Sets `state.georef`.
+/// The full-resolution transform: decode GeoKeys, then try `ModelPixelScale` (+ `ModelTiepoint`,
+/// defaulting to `(0, 0, 0, 0, 0, 0)` when omitted), `ModelTransformation`, GCPs (3+ tiepoints),
+/// and finally the RPC tangent. Sets `state.georef`.
 fn full_res_transform(
     state: &mut CogParseState,
     georef: RawIfdGeoref,
@@ -1676,7 +1690,33 @@ fn full_res_transform(
     }
     let tp_opt = (!state.tiepoints.is_empty()).then_some(state.tiepoints.as_slice());
     let pixel_is_point = state.geo_keys.raster_type == Some(2);
-    let affine = if let Some(m) = georef.model_transform {
+    let affine = if let Some(ps) = georef.pixel_scale.as_ref()
+        && ps.len() >= 2
+        && ps[0].is_finite()
+        && ps[1].is_finite()
+        && ps[0] != 0.0
+        && ps[1] != 0.0
+        && tp_opt.is_none_or(|tp| tp.len() == 6)
+    {
+        let tp = tp_opt.unwrap_or(&[0.0; 6]);
+        let sx = ps[0];
+        // Match GDAL's default (GTIFF_HONOUR_NEGATIVE_SCALEY=NO): ignore negative ScaleY sign.
+        let sy = if ps[1] > 0.0 { -ps[1] } else { ps[1] };
+        let mut c = tp[3] - tp[0] * sx;
+        let mut f = tp[4] - tp[1] * sy;
+        if pixel_is_point {
+            c -= 0.5 * sx;
+            f -= 0.5 * sy;
+        }
+        Affine2D {
+            a: sx,
+            b: 0.0,
+            c,
+            d: 0.0,
+            e: sy,
+            f,
+        }
+    } else if let Some(m) = georef.model_transform {
         if m.len() != 16 {
             return Err(TiffError::Corrupt {
                 what: "ModelTransformation must have exactly 16 values",
@@ -1699,30 +1739,6 @@ fn full_res_transform(
             e: m[5],
             f,
         }
-    } else if let (Some(ps), Some(tp)) = (georef.pixel_scale.as_ref(), tp_opt)
-        && ps.len() >= 2
-        && ps[0].is_finite()
-        && ps[1].is_finite()
-        && ps[0] != 0.0
-        && ps[1] != 0.0
-        && tp.len() >= 6
-    {
-        let sx = ps[0];
-        let sy = -ps[1];
-        let mut c = tp[3] - tp[0] * sx;
-        let mut f = tp[4] - tp[1] * sy;
-        if pixel_is_point {
-            c -= 0.5 * sx;
-            f -= 0.5 * sy;
-        }
-        Affine2D {
-            a: sx,
-            b: 0.0,
-            c,
-            d: 0.0,
-            e: sy,
-            f,
-        }
     } else if let Some(tp) = tp_opt
         && tp.len() >= 18
     {
@@ -1735,10 +1751,6 @@ fn full_res_transform(
             residual_px: fit.residual_px(),
         };
         return Ok(Some(fit.into_transform()));
-    } else if let Some(tp) = tp_opt
-        && tp.len() >= 12
-    {
-        return Err(Unsupported::TooFewGcps(tp.len() / 6).into());
     } else if let Some(rpc) = state.rpc.valid() {
         // RPC00B-only: the tangent affine approximates resolution for overview selection.
         state.georef = GeorefSource::Rpc;

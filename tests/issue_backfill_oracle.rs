@@ -5,8 +5,8 @@
 //! with `cargo test --all-features --test issue_backfill_oracle -- --ignored`.
 
 use cog_header::{
-    Compression, OwnedBand, ParseLimits, SampleType, TiffError, parse_cog, parse_cog_with_limits,
-    parse_grids,
+    Compression, GeorefSource, OwnedBand, ParseLimits, SampleType, TiffError, parse_cog,
+    parse_cog_with_limits, parse_grids,
 };
 
 type RawIfdEntry = (u16, u16, u32, Vec<u8>);
@@ -50,6 +50,15 @@ impl IfdBuilder {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         self.entries.push((tag, 4, vals.len() as u32, bytes));
+        self
+    }
+
+    fn floats(mut self, tag: u16, vals: &[f32]) -> Self {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.entries.push((tag, 11, vals.len() as u32, bytes));
         self
     }
 
@@ -449,4 +458,189 @@ fn issue_55_color_map_unscaled_8bit_palette_matches_gdal() {
         [255, 128, 64, 255],
         "unscaled 0..=255 ColorMap must be preserved like GDAL instead of >> 8 turning it black"
     );
+}
+
+#[test]
+fn issue_81_model_transformation_vs_tiepoint_pixel_scale_precedence() {
+    // ModelTransformation has scale 20, origin (100, 200), while Tiepoint+PixelScale has
+    // scale 10, origin (500000, 4000000). GDAL prefers Tiepoint+PixelScale.
+    let model_transform = [
+        20.0, 0.0, 0.0, 100.0, //
+        0.0, -20.0, 0.0, 200.0, //
+        0.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let ifd = IfdBuilder::base_tiled_4x4(1)
+        .doubles(33550, &[10.0, 10.0, 0.0])
+        .doubles(33922, &[0.0, 0.0, 0.0, 500_000.0, 4_000_000.0, 0.0])
+        .doubles(34264, &model_transform);
+    let idx = parse_cog(&build_tiff(&[ifd], &[None], &[])).expect("parse_cog should succeed");
+    assert_eq!(idx.georef(), GeorefSource::Affine);
+    let a = idx.full_res().transform().expect("transform").affine();
+    assert_eq!(
+        (a.a, a.b, a.c, a.d, a.e, a.f),
+        (10.0, 0.0, 500_000.0, 0.0, -10.0, 4_000_000.0)
+    );
+
+    // When PixelScale is degenerate (0.0), fall back to ModelTransformation.
+    let ifd_fallback = IfdBuilder::base_tiled_4x4(1)
+        .doubles(33550, &[0.0, 10.0, 0.0])
+        .doubles(33922, &[0.0, 0.0, 0.0, 500_000.0, 4_000_000.0, 0.0])
+        .doubles(34264, &model_transform);
+    let idx_fallback =
+        parse_cog(&build_tiff(&[ifd_fallback], &[None], &[])).expect("parse_cog should succeed");
+    assert_eq!(idx_fallback.georef(), GeorefSource::Affine);
+    let af = idx_fallback
+        .full_res()
+        .transform()
+        .expect("transform")
+        .affine();
+    assert_eq!(
+        (af.a, af.b, af.c, af.d, af.e, af.f),
+        (20.0, 0.0, 100.0, 0.0, -20.0, 200.0)
+    );
+}
+
+#[test]
+fn issue_81_negative_pixel_scale_y_ignored_like_gdal() {
+    let ifd = IfdBuilder::base_tiled_4x4(1)
+        .doubles(33550, &[10.0, -10.0, 0.0])
+        .doubles(33922, &[0.0, 0.0, 0.0, 500_000.0, 4_000_000.0, 0.0]);
+    let idx = parse_cog(&build_tiff(&[ifd], &[None], &[])).expect("parse_cog should succeed");
+    assert_eq!(idx.georef(), GeorefSource::Affine);
+    let a = idx.full_res().transform().expect("transform").affine();
+    assert_eq!(
+        (a.a, a.b, a.c, a.d, a.e, a.f),
+        (10.0, 0.0, 500_000.0, 0.0, -10.0, 4_000_000.0)
+    );
+
+    // Non-zero tiepoint pixel coordinate (I=2, J=3) uses sy = -10.0 for f as well.
+    let ifd_offset = IfdBuilder::base_tiled_4x4(1)
+        .doubles(33550, &[10.0, -10.0, 0.0])
+        .doubles(33922, &[2.0, 3.0, 0.0, 500_000.0, 4_000_000.0, 0.0]);
+    let idx_offset =
+        parse_cog(&build_tiff(&[ifd_offset], &[None], &[])).expect("parse_cog should succeed");
+    let ao = idx_offset
+        .full_res()
+        .transform()
+        .expect("transform")
+        .affine();
+    assert_eq!(
+        (ao.a, ao.b, ao.c, ao.d, ao.e, ao.f),
+        (10.0, 0.0, 499_980.0, 0.0, -10.0, 4_000_030.0)
+    );
+}
+
+#[test]
+fn issue_81_two_tiepoints_without_pixel_scale_succeeds_with_no_transform() {
+    let two_gcps = [
+        0.0,
+        0.0,
+        0.0,
+        500_000.0,
+        4_000_000.0,
+        0.0, // GCP 0
+        4.0,
+        4.0,
+        0.0,
+        500_040.0,
+        3_999_960.0,
+        0.0, // GCP 1
+    ];
+    let ifd = IfdBuilder::base_tiled_4x4(1).doubles(33922, &two_gcps);
+    let idx = parse_cog(&build_tiff(&[ifd], &[None], &[]))
+        .expect("2 tiepoints without PixelScale must not fail parse_cog");
+    assert_eq!(idx.georef(), GeorefSource::None);
+    assert!(idx.full_res().transform().is_none());
+    assert_eq!(idx.tiepoints(), &two_gcps);
+}
+
+#[test]
+fn issue_81_float_typed_tiepoint_pixel_scale_and_model_transform() {
+    let ifd = IfdBuilder::base_tiled_4x4(1)
+        .floats(33550, &[10.0, 10.0, 0.0])
+        .floats(33922, &[0.0, 0.0, 0.0, 500_000.0, 4_000_000.0, 0.0]);
+    let idx = parse_cog(&build_tiff(&[ifd], &[None], &[]))
+        .expect("FLOAT-typed ModelPixelScale/ModelTiepoint must widen to f64");
+    assert_eq!(idx.georef(), GeorefSource::Affine);
+    let a = idx.full_res().transform().expect("transform").affine();
+    assert_eq!(
+        (a.a, a.b, a.c, a.d, a.e, a.f),
+        (10.0, 0.0, 500_000.0, 0.0, -10.0, 4_000_000.0)
+    );
+
+    // ModelTransformation (34264) written as FLOAT should also widen cleanly.
+    let model_transform = [
+        20.0_f32, 0.0, 0.0, 100.0, //
+        0.0, -20.0, 0.0, 200.0, //
+        0.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let ifd_mt = IfdBuilder::base_tiled_4x4(1).floats(34264, &model_transform);
+    let idx_mt = parse_cog(&build_tiff(&[ifd_mt], &[None], &[]))
+        .expect("FLOAT-typed ModelTransformation must widen to f64");
+    let am = idx_mt.full_res().transform().expect("transform").affine();
+    assert_eq!(
+        (am.a, am.b, am.c, am.d, am.e, am.f),
+        (20.0, 0.0, 100.0, 0.0, -20.0, 200.0)
+    );
+}
+
+#[test]
+fn issue_81_pixel_scale_without_tiepoint_defaults_to_origin_zero() {
+    let ifd = IfdBuilder::base_tiled_4x4(1).doubles(33550, &[10.0, 10.0, 0.0]);
+    let idx = parse_cog(&build_tiff(&[ifd], &[None], &[])).expect("parse_cog should succeed");
+    assert_eq!(idx.georef(), GeorefSource::Affine);
+    let a = idx.full_res().transform().expect("transform").affine();
+    assert_eq!(
+        (a.a, a.b, a.c, a.d, a.e, a.f),
+        (10.0, 0.0, 0.0, 0.0, -10.0, 0.0)
+    );
+
+    // Negative ScaleY without Tiepoint also yields e = -10.0.
+    let ifd_neg = IfdBuilder::base_tiled_4x4(1).doubles(33550, &[10.0, -10.0, 0.0]);
+    let idx_neg =
+        parse_cog(&build_tiff(&[ifd_neg], &[None], &[])).expect("parse_cog should succeed");
+    let an = idx_neg.full_res().transform().expect("transform").affine();
+    assert_eq!(
+        (an.a, an.b, an.c, an.d, an.e, an.f),
+        (10.0, 0.0, 0.0, 0.0, -10.0, 0.0)
+    );
+
+    // PixelIsPoint (GTRasterTypeGeoKey 1025 = 2) shifts the default (0, 0) origin by half a pixel.
+    let ifd_pip = IfdBuilder::base_tiled_4x4(1)
+        .doubles(33550, &[10.0, 10.0, 0.0])
+        .shorts(34735, &[1, 1, 0, 1, 1025, 0, 1, 2]);
+    let idx_pip =
+        parse_cog(&build_tiff(&[ifd_pip], &[None], &[])).expect("parse_cog should succeed");
+    let ap = idx_pip.full_res().transform().expect("transform").affine();
+    assert_eq!(
+        (ap.a, ap.b, ap.c, ap.d, ap.e, ap.f),
+        (10.0, 0.0, -5.0, 0.0, -10.0, 5.0)
+    );
+}
+
+#[test]
+fn issue_81_gdal_metadata_numeric_prefix_and_sample_whitespace() {
+    let xml = concat!(
+        "<GDALMetadata>",
+        "<Item name=\"OFFSET\" sample=\"1\" role=\"offset\">5xyz</Item>",
+        "<Item name=\"SCALE\" sample=\" 1\" role=\"scale\">2.5abc</Item>",
+        "<Item name=\"DESCRIPTION\" sample=\" 0 \" role=\"description\">BandZero</Item>",
+        "<Item name=\"KEY\" sample=\"\t1\">val</Item>",
+        "<Item name=\"OFFSET\" sample=\"0\" role=\"offset\">xyz</Item>",
+        "<Item name=\"SCALE\" sample=\"invalid\" role=\"scale\">99.0</Item>",
+        "</GDALMetadata>"
+    );
+    let ifd = IfdBuilder::base_tiled_4x4(2).ascii(42112, xml);
+    let idx = parse_cog(&build_tiff(&[ifd], &[None], &[])).expect("parse_cog should succeed");
+
+    let b0 = idx.band(0).expect("band 0");
+    let b1 = idx.band(1).expect("band 1");
+    assert_eq!(b0.description(), "BandZero");
+    assert_eq!(b0.scale(), 1.0);
+    assert_eq!(b0.offset(), 0.0);
+    assert_eq!(b1.scale(), 2.5);
+    assert_eq!(b1.offset(), 5.0);
+    assert_eq!(b1.metadata(), &[("KEY".to_string(), "val".to_string())]);
 }
