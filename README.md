@@ -1,40 +1,48 @@
 # `cog-header`
 
-A sans-IO parser for Classic TIFF, BigTIFF, and Cloud Optimized GeoTIFF (COG) headers. Give it header bytes; it returns a `CogIndex` with image layout, overviews, internal masks, GeoKeys, GCPs, GDAL metadata, PROJ GeoTIFF grids (`gtg`), RPC00B (tag 50844 and `.RPB` sidecars), and the exact byte range of every tile. It never performs I/O and never decodes pixels.
-
-Extracted from [cogzilla](https://github.com/moradology/cogzilla).
-
-- **Safety:** `unsafe_code = "forbid"` (enforced via `[lints.rust]`).
-- **Targets:** `no_std + alloc` with the default `std` feature disabled; builds for `wasm32-unknown-unknown`.
-- **MSRV:** 1.88.
-- **Dependencies:** `pure-proj-core`, `pure-proj-sensor`, `thiserror`, and `libm` (float math, used only without `std`).
-- **Status:** not yet published to crates.io.
-
-In 0.2, `cog_header::Affine2D` and `cog_header::GeoKeys` are re-exports from `pure-proj-core`, so crates depending on both can pass these types directly when using the same revision.
-
-## Why it exists
-
-`image-rs/tiff` expects `Read + Seek` over a whole file. Opening a remote COG over HTTP/S3 should take one speculative 16–128 KiB Range GET. `HeaderBuffer::parse` returns `Parse::Incomplete(ranges)` (every range knowable from the bytes so far, none of them already resident) instead of doing I/O, so you keep control of the HTTP client, caching, and decoder.
+A sans-IO parser for Classic TIFF, BigTIFF, and Cloud Optimized GeoTIFF (COG) headers. Give it header bytes; it returns a `CogIndex` with image layout, overviews, masks, GeoKeys, GCPs, RPCs, and the exact byte range of every tile. It never performs I/O and never decodes pixels.
 
 ## Example
 
+In memory:
+
 ```rust
-use cog_header::{TileLocation, TiffError, parse_cog};
+use cog_header::{TiffError, parse_cog};
 
-fn inspect(header_and_ifds: &[u8]) -> Result<(), TiffError> {
-    let index = parse_cog(header_and_ifds)?;
-    let ifd = index.full_res();
-    let (width, height) = ifd.size();
-    println!("{width}x{height} {}, EPSG {:?}", ifd.layout().sample_type(), index.epsg());
-
-    for level in index.levels() {
-        if let TileLocation::Data(range) = level.tile(0, 0, 0)? {
-            println!("{:?}: fetch bytes {}..{}", level.size(), range.start(), range.end());
+fn inspect(bytes: &[u8]) -> Result<(), TiffError> {
+    let cog = parse_cog(bytes)?;
+    let ifd = cog.full_res();
+    println!("{:?} EPSG {:?}", ifd.size(), cog.epsg());
+    if let Some(t) = ifd.transform() {
+        println!("origin -> {:?}", t.to_crs(0.0, 0.0));
+    }
+    if let Some(level) = cog.levels().next() {
+        if let Some(range) = level.tile(0, 0, 0)?.byte_range() {
+            println!("tile (0,0): {range}");
         }
     }
     Ok(())
 }
 ```
+
+Remote, ranged (each round of missing ranges is fetched in one batch):
+
+```rust,ignore
+let prefix = store.get_range(&path, 0..32 * 1024).await?; // speculative head
+let cog = CogIndex::open_with(&prefix, async |ranges| {
+    store.get_ranges(&path, &ranges).await.map(|bs| bs.into_iter().map(|b| b.to_vec()).collect())
+})
+.await?;
+```
+
+## Why it exists
+
+`tiff` expects `Read + Seek` over a whole file, and `async-tiff` fetches IFDs sequentially through its own reader. `cog-header` does no I/O:
+
+- **Single-round batched metadata parsing:** `HeaderBuffer::parse` returns `Parse::Incomplete(ranges)` (every range knowable so far, none already resident), so IFD chains, GeoKeys, and tile tables are fetched in a few batched rounds. `open_with` / `open_blocking` drive that loop, bounded by `ParseLimits::max_rounds`. You keep the HTTP client, cache, and decoder.
+- **Unified strips and tiles:** one `tile(tx, ty, band)` API addresses both, with exact `ByteRange`s.
+- **Typed sparse tiles:** `TileLocation::Sparse` distinguishes absent tiles from data, instead of zero-length ranges.
+- **Georeferencing built in:** pixel↔CRS transforms, GCP fits, and RPC00B (tag 50844 and `.RPB` sidecars), plus GeoKeys, GDAL metadata, and `gtg` grids.
 
 For remote files, insert the first 16–128 KiB into a `HeaderBuffer`, fetch whatever ranges `parse` asks for, insert them with `insert_range` (which rejects short reads past EOF with `TiffError::Truncated` instead of retrying forever), and parse again until it returns `Parse::Complete(index)`:
 
@@ -65,29 +73,13 @@ fn open(fetch: impl Fn(ByteRange) -> Vec<u8>) -> Result<CogIndex, TiffError> {
 
 **Header and metadata parser only.** No pixel codecs, no predictor math (see `tiff-predictor`), and no GeoTIFF writer. If you want to decode local TIFF images end to end, use `tiff`.
 
-## Fuzzing
+## What this is not
 
-`fuzz/` is a standalone `cargo-fuzz` crate (not published) with two targets:
+**Header and metadata parser only.** No pixel codecs, no predictor math (see `tiff-predictor`), and no GeoTIFF writer. If you want to decode local TIFF images end to end, use `tiff`.
 
-- `grid_ifd_graph`: `parse_grids` under small `ParseLimits`; checks grid count and aggregate retained metadata stay within one budget.
-- `sparse_equivalence`: drives a `HeaderBuffer` from an in-memory file and checks that requested ranges are sorted, disjoint and never already resident, that every round makes progress, and that the result equals `parse_cog`'s.
+## Releasing and fuzzing
 
-```sh
-python3 fuzz/gen_seeds.py   # regenerate seeds (Classic/BigTIFF, II/MM, nested SubIFDs)
-cargo +nightly fuzz run grid_ifd_graph fuzz/corpus/grid_ifd_graph fuzz/seeds/grid_ifd_graph
-```
-
-## Release verification
-
-Run the [oracle workflow](https://github.com/moradology/cog-header/actions/workflows/oracle.yml)
-manually on the candidate revision before tagging. Require a successful
-**Verify release candidate** job on that same commit and its `v*` tag before
-publishing. The job requires the independent comparison to pass and runs
-`cargo publish --dry-run`. It does not publish.
-
-Keep reference versions pinned and inputs reproducible. When updating a
-reference, review fixture differences and document any tolerance or intentional
-deviation alongside the comparison.
+Maintainer runbooks (release verification, fuzzing) are in [RELEASING.md](RELEASING.md).
 
 ## License
 
