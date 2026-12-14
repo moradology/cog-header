@@ -540,9 +540,6 @@ pub(crate) fn parse_gdal_metadata(
     budget: &mut usize,
     max_limit: usize,
 ) -> Result<(), TiffError> {
-    const MAX_META_ITEMS: usize = 256;
-    let mut stored_items = 0usize;
-
     for item in GdalMetadataItems::new(xml) {
         if item.oversized || item.name.is_empty() {
             continue;
@@ -566,15 +563,11 @@ pub(crate) fn parse_gdal_metadata(
         }
 
         if item.role.eq_ignore_ascii_case("description") {
-            if stored_items >= MAX_META_ITEMS {
-                continue;
-            }
             if let SampleScope::Band(idx) = item.sample
                 && let Some(band) = bands.get_mut(idx)
             {
                 charge(budget, item.text.len(), max_limit)?;
                 band.description = item.text.into_owned();
-                stored_items += 1;
             }
             continue;
         }
@@ -585,7 +578,7 @@ pub(crate) fn parse_gdal_metadata(
         }
 
         // 3. Ordinary metadata is filtered to the default domain and valid band scope.
-        if !item.domain.is_empty() || stored_items >= MAX_META_ITEMS {
+        if !item.domain.is_empty() {
             continue;
         }
 
@@ -600,7 +593,6 @@ pub(crate) fn parse_gdal_metadata(
             bands[idx]
                 .metadata
                 .push((item.name.into_owned(), item.text.into_owned()));
-            stored_items += 1;
         }
     }
     Ok(())

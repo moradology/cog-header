@@ -143,6 +143,7 @@ pub fn parse_grids(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<Grid>, Tiff
     // One budget for the whole traversal: carried from grid to grid.
     let mut parsed_tag_bytes = 0usize;
     let mut total_meta_bytes = 0usize;
+    let mut total_entries = 0u64;
     // (ifd offset, parent)
     let mut stack: Vec<(u64, Option<usize>)> = vec![(header.first_ifd, None)];
     while let Some((offset, parent)) = stack.pop() {
@@ -163,6 +164,14 @@ pub fn parse_grids(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<Grid>, Tiff
         let (entries, next) =
             parse_ifd_entries(&reader, offset, is_bigtiff, limits.max_ifd_entries)
                 .map_err(|f| f.at(None, offset).into_error())?;
+        total_entries = total_entries.saturating_add(entries.len() as u64);
+        if total_entries > limits.max_total_ifd_entries {
+            return Err(TiffError::limit(
+                "max_total_ifd_entries",
+                total_entries,
+                limits.max_total_ifd_entries,
+            ));
+        }
         // Chained siblings (both top-level and within SubIFDs) come after this grid's subtree.
         if next != 0 {
             stack.push((next, parent));

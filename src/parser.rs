@@ -2068,6 +2068,7 @@ fn parse_inner(
     let mut next_ifd = header.first_ifd;
     let mut missing: Vec<ByteRange> = Vec::new();
     let mut is_first_image_ifd = true;
+    let mut total_entries = 0u64;
 
     while next_ifd != 0 {
         if visited_ifds.contains(&next_ifd) {
@@ -2092,6 +2093,14 @@ fn parse_inner(
                 Err(Fault::Error(e)) => return Err(e.in_ifd(None, ifd_offset)),
             };
         next_ifd = following;
+        total_entries = total_entries.saturating_add(entries.len() as u64);
+        if total_entries > limits.max_total_ifd_entries {
+            return Err(TiffError::limit(
+                "max_total_ifd_entries",
+                total_entries,
+                limits.max_total_ifd_entries,
+            ));
+        }
 
         let raw = decode_ifd_tags(
             &reader,

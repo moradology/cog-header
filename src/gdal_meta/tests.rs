@@ -218,3 +218,21 @@ fn oversized_body_is_skipped_cleanly() {
     let bands = parse_bands(&xml, 1);
     assert_eq!(bands[0].metadata, vec![("ok".to_string(), "y".to_string())]);
 }
+
+#[test]
+fn hyperspectral_band_descriptions_are_not_truncated() {
+    let mut xml = String::from("<GDALMetadata>");
+    for i in 0..285 {
+        xml.push_str(&format!(
+            r#"<Item name="DESCRIPTION" sample="{i}" role="description">band_{}</Item><Item name="wl" sample="{i}">{}</Item>"#,
+            i + 1,
+            400 + i
+        ));
+    }
+    xml.push_str("</GDALMetadata>");
+    let bands = parse_bands(&xml, 285);
+    for (i, b) in bands.iter().enumerate() {
+        assert_eq!(b.description, format!("band_{}", i + 1));
+        assert_eq!(b.metadata, vec![("wl".to_string(), (400 + i).to_string())]);
+    }
+}
