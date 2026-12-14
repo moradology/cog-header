@@ -44,7 +44,9 @@ let cog = CogIndex::open_with(&prefix, async |ranges| {
 - **Typed sparse tiles:** `TileLocation::Sparse` distinguishes absent tiles from data, instead of zero-length ranges.
 - **Georeferencing built in:** pixel↔CRS transforms, GCP fits, and RPC00B (tag 50844 and `.RPB` sidecars), plus GeoKeys, GDAL metadata, and `gtg` grids.
 
-For remote files, insert the first 16–128 KiB into a `HeaderBuffer`, fetch whatever ranges `parse` asks for, insert them with `insert_range` (which rejects short reads past EOF with `TiffError::Truncated` instead of retrying forever), and parse again until it returns `Parse::Complete(index)`:
+For remote files, insert the first 16–128 KiB into a `HeaderBuffer`, fetch whatever ranges `parse` asks for, insert them with `insert_range`, and parse again until it returns `Parse::Complete(index)`.
+
+To avoid a separate round trip for the entry count, the parser requests up to 1 KiB at a new IFD. Use `HeaderBuffer::with_file_len(len)` to clamp requests for exact reads. Otherwise return the available bytes when a request extends past EOF. A short response signals EOF. Missing required bytes still produce `TiffError::Truncated` during insertion or the next parse.
 
 ```rust
 use cog_header::{ByteRange, CogIndex, HeaderBuffer, Parse, ParseLimits, TiffError};
@@ -58,7 +60,7 @@ fn open(fetch: impl Fn(ByteRange) -> Vec<u8>) -> Result<CogIndex, TiffError> {
             Parse::Complete(index) => return Ok(index),
             Parse::Incomplete(ranges) => {
                 for r in ranges {
-                    // Rejects short follow-up fetches (past EOF) with `TiffError::Truncated`.
+                    // Keep the original range so insert_range knows which bytes are optional.
                     buf.insert_range(r, &fetch(r))?;
                 }
             }

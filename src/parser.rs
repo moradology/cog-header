@@ -677,10 +677,6 @@ fn parse_ifd_entries(
         .checked_sub(ifd_offset)
         .and_then(|d| d.checked_add(next_ifd_size))
         .ok_or(TiffError::corrupt("IFD size overflow"))?;
-    // NOTE: the parser knows neither the file size nor whether a short read is EOF, and
-    // `HeaderBuffer::insert_range` rejects short reads, so this requests the exact IFD span
-    // (a second wave after the 2/8-byte entry count). Speculative over-fetch would need a
-    // file-size-aware API and EOF-tolerant insertion; see #78.
     let _ = r.need(ifd_offset, total_ifd_bytes)?;
 
     let mut entries = Vec::with_capacity(num_entries as usize);
@@ -2113,7 +2109,15 @@ fn parse_inner(
             match parse_ifd_entries(&reader, ifd_offset, is_bigtiff, limits.max_ifd_entries) {
                 Ok(pair) => pair,
                 Err(Fault::Missing(range)) => {
-                    missing.push(range);
+                    // Only a missing entry count leaves the directory size unknown.
+                    // Once resident, parse_ifd_entries requests the exact remaining span.
+                    let count_size = if is_bigtiff { 8 } else { 2 };
+                    let request = if range.len() == count_size {
+                        range.prefetch_to(ifd_offset.saturating_add(1024))
+                    } else {
+                        range
+                    };
+                    missing.push(request);
                     break;
                 }
                 Err(Fault::Error(e)) => return Err(e.in_ifd(None, ifd_offset)),

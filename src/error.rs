@@ -79,17 +79,17 @@ pub enum Unsupported {
 
 /// Errors returned while parsing TIFF / BigTIFF / COG metadata or locating tiles.
 ///
-/// Missing bytes during an incremental parse are *not* an error: [`crate::HeaderBuffer::parse`]
-/// reports them as [`crate::Parse::Incomplete`].
+/// [`crate::HeaderBuffer::parse`] reports missing bytes as [`crate::Parse::Incomplete`]
+/// unless required bytes lie beyond a known EOF.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum TiffError {
-    /// A contiguous buffer ends before the metadata does; retry with a longer prefix.
+    /// The file or contiguous prefix ends before the required metadata.
     #[error("truncated input: need {required} bytes, have {available}")]
     Truncated {
         /// Byte offset (exclusive end) the parser needed.
         required: u64,
-        /// Bytes available in the contiguous buffer.
+        /// Exclusive end of the file, prefix, or short response.
         available: u64,
     },
     /// The first bytes are not a Classic TIFF or BigTIFF header.
