@@ -425,9 +425,9 @@ impl<'a> Iterator for GdalMetadataItems<'a> {
                 None => SampleScope::Dataset,
                 Some(s) => {
                     let decoded = unescape_xml_once(s);
-                    match decoded.parse::<usize>() {
-                        Ok(idx) => SampleScope::Band(idx),
-                        Err(_) => SampleScope::Invalid,
+                    match parse_gdal_sample_index(&decoded) {
+                        Some(idx) => SampleScope::Band(idx),
+                        None => SampleScope::Invalid,
                     }
                 }
             };
@@ -550,7 +550,7 @@ pub(crate) fn parse_gdal_metadata(
         if is_scale || item.role.eq_ignore_ascii_case("offset") {
             if let SampleScope::Band(idx) = item.sample
                 && let Some(band) = bands.get_mut(idx)
-                && let Ok(v) = item.text.trim().parse::<f64>()
+                && let Some(v) = crate::parser::parse_gdal_nodata(&item.text)
                 && v.is_finite()
             {
                 if is_scale {
@@ -596,6 +596,19 @@ pub(crate) fn parse_gdal_metadata(
         }
     }
     Ok(())
+}
+
+/// Parse a band index from the `sample` attribute of a `GDAL_METADATA` `<Item>`, skipping leading
+/// ASCII whitespace and allowing an optional `+` sign and trailing non-digits (matching GDAL's
+/// `atoi` while rejecting strings with no leading digits so `sample="invalid"` stays invalid).
+fn parse_gdal_sample_index(s: &str) -> Option<usize> {
+    let s = s.trim_ascii_start();
+    let s = s.strip_prefix('+').unwrap_or(s);
+    let end = s.bytes().take_while(u8::is_ascii_digit).count();
+    if end == 0 {
+        return None;
+    }
+    s[..end].parse::<usize>().ok()
 }
 
 /// Deduct `bytes` from the remaining retained-metadata `budget` before the allocation exists.
