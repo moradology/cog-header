@@ -360,7 +360,9 @@ impl CogIndex {
         &self.full_res
     }
 
-    /// Reduced-resolution IFDs, finest first.
+    /// Reduced-resolution IFDs, finest first by descending width, then descending height.
+    /// For anisotropic levels, a wider image comes first even if it is shorter.
+    /// Levels with identical dimensions retain file order.
     #[inline]
     pub fn overviews(&self) -> &[Ifd] {
         &self.overviews

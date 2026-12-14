@@ -1030,6 +1030,79 @@ fn multipage_tiff_ignores_non_overview_pages_and_keeps_ifd0_pinned() {
 }
 
 #[test]
+fn anisotropic_overviews_are_invariant_to_ifd_order() {
+    use crate::fixture::RawTiffBuilder;
+
+    // Hand-ranked by width, then height. Pixel sizes follow from a 2048 x 3072
+    // map extent, independently of how the parser sorts or scales the levels.
+    const EXPECTED: [((u32, u32), f64, f64); 5] = [
+        ((512, 512), 4., -6.),
+        ((512, 256), 4., -12.),
+        ((512, 128), 4., -24.),
+        ((256, 256), 8., -12.),
+        ((256, 64), 8., -48.),
+    ];
+
+    fn check(order: &mut [usize; 5], start: usize) {
+        if start < order.len() {
+            for i in start..order.len() {
+                order.swap(start, i);
+                check(order, start + 1);
+                order.swap(start, i);
+            }
+            return;
+        }
+
+        for masked in [false, true] {
+            let mut file = RawTiffBuilder::new(1024, 1024)
+                .tiled(1024, 1024)
+                .pixels_bytes(vec![0; 1024 * 1024])
+                .scale_tiepoint([2., 3., 0.], vec![0., 0., 0., 10., 20., 0.]);
+            for &i in order.iter() {
+                let ((w, h), _, _) = EXPECTED[i];
+                file = file.overview(
+                    RawTiffBuilder::new(w, h)
+                        .tiled(w, h)
+                        .pixels_bytes(vec![0; (w * h) as usize]),
+                );
+            }
+            if masked {
+                // Reverse canonical order so positional attachment cannot pass.
+                for ((w, h), _, _) in EXPECTED.into_iter().rev() {
+                    file = file.page(
+                        RawTiffBuilder::new(w, h)
+                            .new_subfile_type(5)
+                            .photometric(4)
+                            .bps(1)
+                            .tiled(w, h)
+                            .pixels_bytes(vec![255; (w * h / 8) as usize]),
+                    );
+                }
+            }
+            let index = parse_cog(&file.build()).unwrap();
+            assert_eq!(index.overviews().len(), EXPECTED.len());
+            for (level, (size, a, e)) in index.overviews().iter().zip(EXPECTED) {
+                assert_eq!(level.size(), size, "order {order:?}");
+                assert_eq!(
+                    level.transform().unwrap().affine(),
+                    Affine2D {
+                        a,
+                        b: 0.,
+                        c: 10.,
+                        d: 0.,
+                        e,
+                        f: 20.,
+                    }
+                );
+                assert_eq!(level.mask().map(|m| m.size()), masked.then_some(size));
+            }
+        }
+    }
+
+    check(&mut [2, 0, 1, 3, 4], 0);
+}
+
+#[test]
 fn multipage_tiff_accepts_valid_reduced_resolution_overviews_and_masks() {
     // Positive control: true reduced-resolution overviews (NewSubfileType = 1) are accepted
     // and sorted coarsest-last, while unrelated pages (NewSubfileType = 0) are ignored, and

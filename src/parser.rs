@@ -2016,11 +2016,10 @@ fn finalize_cog_index(
     let Some(mut full_res) = levels.next() else {
         return Err(TiffError::corrupt("no image IFDs found"));
     };
-    // Overviews finest to coarsest. Each overview's resolution is the full-resolution one
-    // scaled by `full_width / width`, so ordering by width is ordering by resolution (and needs
-    // no transform). The sort is stable, so equal widths keep file order.
+    // Finest first for anisotropic levels means descending width, then descending
+    // height. Stable sorting preserves file order for identical dimensions.
     let mut overviews: Vec<Ifd> = levels.collect();
-    overviews.sort_by_key(|ifd| core::cmp::Reverse(ifd.width));
+    overviews.sort_by_key(|ifd| core::cmp::Reverse(ifd.size()));
 
     // Attach each mask to the first unmasked image of the same size, finest first.
     for m in state.mask_ifds {
