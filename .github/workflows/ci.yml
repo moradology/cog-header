@@ -10,16 +10,21 @@ env:
   CARGO_TERM_COLOR: always
   RUST_MIN_STACK: 8388608
 
+permissions:
+  contents: read
+
 jobs:
   ci:
     name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [thales, arm64-mini]
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/sensor
         with:
           token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
@@ -40,9 +45,11 @@ jobs:
           RUSTDOCFLAGS: --cfg docsrs -D warnings
 
   wasm:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/sensor
         with:
           token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
@@ -54,9 +61,11 @@ jobs:
       - run: cargo check --target wasm32-unknown-unknown --no-default-features
 
   msrv:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/sensor
         with:
           token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
@@ -68,9 +77,11 @@ jobs:
       - run: cargo test --doc --no-default-features
 
   package:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/sensor
         with:
           token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
@@ -80,13 +91,15 @@ jobs:
       - run: cargo package --config 'patch.crates-io.pure-proj-core.path=".ci-deps/pure-proj/core"' --config 'patch.crates-io.pure-proj-sensor.path=".ci-deps/pure-proj/sensor"'
 
   fuzz-smoke:
-    runs-on: thales
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         target: [grid_ifd_graph, sparse_equivalence]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/sensor
         with:
           token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
@@ -108,11 +121,12 @@ jobs:
 
   semver:
     if: github.event_name == 'pull_request'
-    runs-on: thales
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: ./.github/actions/sensor
         with:
           token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
