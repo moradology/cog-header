@@ -12,7 +12,7 @@ Or add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-cog-header = "0.2"
+cog-header = "0.3"
 ```
 
 ## Example

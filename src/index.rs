@@ -35,6 +35,7 @@ pub enum GeorefSource {
 /// RPC00B metadata found in the file (tag 50844 or the `GDAL_METADATA` `RPC` domain) or
 /// attached with [`CogIndex::with_rpc`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum RpcState {
     /// No RPC metadata.
     Absent,
@@ -67,6 +68,7 @@ impl RpcState {
 
 /// Numeric value of a `GDAL_NODATA` tag.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum NodataValue {
     /// An integer in `i64` range (exact).
     Int(i64),
