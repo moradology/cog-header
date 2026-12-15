@@ -35,7 +35,7 @@ pub(crate) const DEFAULT_MAX_JPEG_TABLES_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ParseLimits {
-    /// Maximum number of IFDs visited (plus, for [`crate::parse_grids`], queued `SubIFDs`).
+    /// Maximum number of visited and pending IFDs, including `SubIFDs`.
     /// Default: 4096.
     pub max_ifds: usize,
     /// Budget for decoded tag arrays, and separately for metadata retained by the result.

@@ -2073,8 +2073,32 @@ fn finalize_cog_index(
     })
 }
 
-/// Walk the IFD chain. `Ok(Err(ranges))`: bytes to fetch before the index can be built (only
-/// for sparse backings).
+/// Bound the entire frontier before fetching or allocating a SubIFD array.
+/// Both the grid and image walkers include queued siblings in the budget.
+fn read_sub_ifds(
+    reader: &Reader<'_>,
+    entries: &[TagEntry],
+    state: &mut CogParseState,
+    known_ifds: usize,
+    limits: &ParseLimits,
+) -> Result<Vec<u64>, Fault> {
+    let Some(entry) = entries.iter().find(|e| e.tag == TAG_SUB_IFDS) else {
+        return Ok(Vec::new());
+    };
+    if entry.count > limits.max_ifds.saturating_sub(known_ifds) as u64 {
+        return Err(TiffError::limit(
+            "max_ifds",
+            (known_ifds as u64).saturating_add(entry.count),
+            limits.max_ifds as u64,
+        )
+        .into());
+    }
+    state.charge_tag(entry.count, core::mem::size_of::<u64>())?;
+    entry.read_typed_vec::<u64>(reader, limits.max_tag_array_bytes)
+}
+
+/// Walk the IFD chain and its SubIFD subtrees. For sparse backings,
+/// `Ok(Err(ranges))` lists bytes to fetch before the index can be built.
 fn parse_inner(
     backing: Backing<'_>,
     limits: &ParseLimits,
@@ -2090,24 +2114,26 @@ fn parse_inner(
     let mut state = CogParseState::new(limits);
     // Guard against cyclic IFD chains and runaway IFD counts (O(log N) lookup).
     let mut visited_ifds: BTreeSet<u64> = BTreeSet::new();
-    let mut next_ifd = header.first_ifd;
+    let mut pending = vec![header.first_ifd];
     let mut missing: Vec<ByteRange> = Vec::new();
     let mut is_first_image_ifd = true;
     let mut total_entries = 0u64;
 
-    while next_ifd != 0 {
-        if visited_ifds.contains(&next_ifd) {
+    while let Some(ifd_offset) = pending.pop() {
+        if ifd_offset == 0 {
+            continue;
+        }
+        if visited_ifds.contains(&ifd_offset) {
             return Err(TiffError::corrupt("cyclic IFD chain"));
         }
-        if visited_ifds.len() >= limits.max_ifds {
+        if visited_ifds.len() + pending.len() >= limits.max_ifds {
             return Err(TiffError::limit(
                 "max_ifds",
-                (visited_ifds.len() + 1) as u64,
+                (visited_ifds.len() + pending.len() + 1) as u64,
                 limits.max_ifds as u64,
             ));
         }
-        visited_ifds.insert(next_ifd);
-        let ifd_offset = next_ifd;
+        visited_ifds.insert(ifd_offset);
         let (entries, following) =
             match parse_ifd_entries(&reader, ifd_offset, is_bigtiff, limits.max_ifd_entries) {
                 Ok(pair) => pair,
@@ -2121,11 +2147,14 @@ fn parse_inner(
                         range
                     };
                     missing.push(request);
-                    break;
+                    continue;
                 }
                 Err(Fault::Error(e)) => return Err(e.in_ifd(None, ifd_offset)),
             };
-        next_ifd = following;
+        // Visit children in tag order before the next sibling at any depth.
+        if following != 0 {
+            pending.push(following);
+        }
         total_entries = total_entries.saturating_add(entries.len() as u64);
         if total_entries > limits.max_total_ifd_entries {
             return Err(TiffError::limit(
@@ -2157,6 +2186,17 @@ fn parse_inner(
             ifd_offset,
             &mut missing,
         )?;
+        match read_sub_ifds(
+            &reader,
+            &entries,
+            &mut state,
+            visited_ifds.len() + pending.len(),
+            limits,
+        ) {
+            Ok(children) => pending.extend(children.into_iter().rev().filter(|&o| o != 0)),
+            Err(Fault::Missing(range)) => missing.push(range),
+            Err(Fault::Error(e)) => return Err(e.in_ifd(Some(TAG_SUB_IFDS), ifd_offset)),
+        }
         let is_mask = (raw.subfile_type & 4) != 0;
         // Out-of-line values that are not resident leave defaults behind: only judge an IFD
         // once nothing is outstanding.
