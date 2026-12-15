@@ -245,6 +245,13 @@ def expect_from_gdal(path):
     # every non-mask top-level page after the full-res one, in file order
     ovs = [l for l in levels if l is not full and not l["subtype"] & 4]
     e["levels"] = 1 + len(ovs)
+    # GDAL can group mask IFDs after the image overviews. Match by pixel dimensions.
+    masks = {}
+    for page in levels:
+        if page["subtype"] & 4:
+            size = (page["w"], page["h"])
+            assert size not in masks, f"{path}: duplicate mask for {size}"
+            masks[size] = page
     with rasterio.Env(GEOREF_SOURCES="INTERNAL"), rasterio.open(path) as ds:
         assert (ds.width, ds.height) == (full["w"], full["h"]), "GDAL/tifffile disagree on size"
         assert ds.overviews(1) == [
@@ -269,9 +276,7 @@ def expect_from_gdal(path):
         e["dtype"] = ds.dtypes[0]
         # libtiff's own raw tags for the full-resolution image
         bw, bh = ds.block_shapes[0][1], ds.block_shapes[0][0]
-        has_mask_ifd = any(l["subtype"] & 4 for l in levels)
-        e["mask"] = "yes" if has_mask_ifd else "no"
-        if has_mask_ifd:
+        if (ds.width, ds.height) in masks:
             assert any(f == rasterio.enums.MaskFlags.per_dataset for f in ds.mask_flag_enums[0])
         across, down = -(-ds.width // bw), -(-ds.height // bh)
         for band in range(full["spp"] if full["planar"] == 2 else 1):
@@ -291,6 +296,15 @@ def expect_from_gdal(path):
         e[f"{p}.planar"] = "chunky" if l["planar"] == 1 else "planar"
         e[f"{p}.compression"] = str(l["comp"])
         emit_blocks(e, p, l)
+        mask = masks.pop((l["w"], l["h"]), None)
+        mp = f"{p}.mask"
+        e[mp] = "yes" if mask is not None else "no"
+        if mask is not None:
+            e[f"{mp}.size"] = f"{mask['w']} {mask['h']}"
+            e[f"{mp}.block"] = f"{mask['bw']} {mask['bh']}"
+            e[f"{mp}.chunking"] = mask["chunking"]
+            emit_blocks(e, mp, mask)
+    assert not masks, f"{path}: unmatched mask sizes {list(masks)}"
     return e
 
 
@@ -334,7 +348,11 @@ def gdal_fixture(name, shape, dtype, transform, crs, nodata=None, tags=None,
                 dst.write_mask(m)
             if overviews:
                 dst.build_overviews(list(overviews), Resampling.nearest)
-    write_expect(name, expect_from_gdal(path))
+    e = expect_from_gdal(path)
+    if mask:
+        for i in range(1 + len(overviews)):
+            assert e[f"level.{i}.mask"] == "yes", f"{name}: missing internal mask at level {i}"
+    write_expect(name, e)
 
 
 def cog_fixture(name, shape, dtype, transform, crs, nodata, **opts):
