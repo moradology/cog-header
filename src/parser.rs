@@ -1670,8 +1670,8 @@ fn resolve_sample_type(
     }
 }
 
-/// The full-resolution transform: decode GeoKeys, then try `ModelPixelScale` (+ `ModelTiepoint`,
-/// defaulting to `(0, 0, 0, 0, 0, 0)` when omitted), `ModelTransformation`, GCPs (3+ tiepoints),
+/// The full-resolution transform: decode GeoKeys, then try `ModelPixelScale` (using the first
+/// tiepoint or a zero origin if absent), `ModelTransformation`, GCPs (3+ tiepoints),
 /// and finally the RPC tangent. Sets `state.georef`.
 fn full_res_transform(
     state: &mut CogParseState,
@@ -1699,17 +1699,19 @@ fn full_res_transform(
         && ps[1].is_finite()
         && ps[0] != 0.0
         && ps[1] != 0.0
-        && tp_opt.is_none_or(|tp| tp.len() == 6)
     {
-        let tp = tp_opt.unwrap_or(&[0.0; 6]);
         let sx = ps[0];
         // Match GDAL's default (GTIFF_HONOUR_NEGATIVE_SCALEY=NO): ignore negative ScaleY sign.
         let sy = if ps[1] > 0.0 { -ps[1] } else { ps[1] };
-        let mut c = tp[3] - tp[0] * sx;
-        let mut f = tp[4] - tp[1] * sy;
-        if pixel_is_point {
-            c -= 0.5 * sx;
-            f -= 0.5 * sy;
+        let (mut c, mut f) = (0.0, 0.0);
+        if let Some(tp) = tp_opt {
+            // GDAL shifts only an explicit tiepoint, even when all its values are zero.
+            c = tp[3] - tp[0] * sx;
+            f = tp[4] - tp[1] * sy;
+            if pixel_is_point {
+                c -= 0.5 * sx;
+                f -= 0.5 * sy;
+            }
         }
         Affine2D {
             a: sx,
