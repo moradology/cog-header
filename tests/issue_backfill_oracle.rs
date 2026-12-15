@@ -606,18 +606,62 @@ fn issue_81_pixel_scale_without_tiepoint_defaults_to_origin_zero() {
         (an.a, an.b, an.c, an.d, an.e, an.f),
         (10.0, 0.0, 0.0, 0.0, -10.0, 0.0)
     );
+}
 
-    // PixelIsPoint (GTRasterTypeGeoKey 1025 = 2) shifts the default (0, 0) origin by half a pixel.
-    let ifd_pip = IfdBuilder::base_tiled_4x4(1)
-        .doubles(33550, &[10.0, 10.0, 0.0])
-        .shorts(34735, &[1, 1, 0, 1, 1025, 0, 1, 2]);
-    let idx_pip =
-        parse_cog(&build_tiff(&[ifd_pip], &[None], &[])).expect("parse_cog should succeed");
-    let ap = idx_pip.full_res().transform().expect("transform").affine();
-    assert_eq!(
-        (ap.a, ap.b, ap.c, ap.d, ap.e, ap.f),
-        (10.0, 0.0, -5.0, 0.0, -10.0, 5.0)
-    );
+#[test]
+fn issue_96_pixel_scale_uses_first_tiepoint_and_preserves_all() {
+    let points = [0., 0., 0., 0., 0., 0., 1., 0., 0., 2., 0., 0.];
+    let ifd = IfdBuilder::base_tiled_4x4(1)
+        .doubles(33550, &[2., 4., 0.])
+        .doubles(33922, &points);
+    let idx = parse_cog(&build_tiff(&[ifd], &[None], &[])).unwrap();
+    assert_eq!(idx.georef(), GeorefSource::Affine);
+    assert_eq!(idx.tiepoints(), &points);
+    let a = idx.full_res().transform().unwrap().affine();
+    assert_eq!((a.c, a.a, a.b, a.f, a.d, a.e), (0., 2., 0., 0., 0., -4.));
+}
+
+#[test]
+fn issue_96_valid_scale_takes_precedence_over_gcp_fit() {
+    // The GCPs imply different scales from the explicit (2, 4).
+    let points = [
+        1., 1., 0., 12., 16., 0., 2., 1., 0., 22., 16., 0., 1., 2., 0., 12., 6., 0.,
+    ];
+    for scale in [None, Some([0., 4., 0.]), Some([2., 4., 0.])] {
+        let mut ifd = IfdBuilder::base_tiled_4x4(1).doubles(33922, &points);
+        if let Some(ps) = scale {
+            ifd = ifd.doubles(33550, &ps);
+        }
+        let idx = parse_cog(&build_tiff(&[ifd], &[None], &[])).unwrap();
+        assert_eq!(idx.tiepoints(), &points);
+        let a = idx.full_res().transform().unwrap().affine();
+        if scale == Some([2., 4., 0.]) {
+            assert_eq!(idx.georef(), GeorefSource::Affine);
+            assert_eq!((a.c, a.a, a.b, a.f, a.d, a.e), (10., 2., 0., 20., 0., -4.));
+        } else {
+            assert!(matches!(idx.georef(), GeorefSource::Gcp { .. }));
+            assert!((a.a - 10.).abs() < 1e-10 && (a.e + 10.).abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn issue_96_pixel_is_point_shifts_only_an_explicit_tiepoint() {
+    for (explicit, expected) in [
+        (false, (0., 2., 0., 0., 0., -4.)),
+        (true, (-1., 2., 0., 2., 0., -4.)),
+    ] {
+        let mut ifd = IfdBuilder::base_tiled_4x4(1)
+            .doubles(33550, &[2., 4., 0.])
+            .shorts(34735, &[1, 1, 0, 1, 1025, 0, 1, 2]);
+        if explicit {
+            ifd = ifd.doubles(33922, &[0.; 6]);
+        }
+        let idx = parse_cog(&build_tiff(&[ifd], &[None], &[])).unwrap();
+        assert_eq!(idx.georef(), GeorefSource::Affine);
+        let a = idx.full_res().transform().unwrap().affine();
+        assert_eq!((a.c, a.a, a.b, a.f, a.d, a.e), expected);
+    }
 }
 
 #[test]
