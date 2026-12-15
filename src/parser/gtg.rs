@@ -177,28 +177,14 @@ pub fn parse_grids(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<Grid>, Tiff
             stack.push((next, parent));
         }
         let mut state = CogParseState::with_budget(limits, parsed_tag_bytes, total_meta_bytes);
-        let sub_ifds: Vec<u64> = match entries.iter().find(|e| e.tag == TAG_SUB_IFDS) {
-            Some(e) => {
-                // Bound visited + pending before materializing or enqueuing any child.
-                let claimed = usize::try_from(e.count).unwrap_or(usize::MAX);
-                let total = visited
-                    .len()
-                    .saturating_add(stack.len())
-                    .saturating_add(claimed);
-                if total > limits.max_ifds {
-                    return Err(TiffError::limit(
-                        "max_ifds",
-                        total as u64,
-                        limits.max_ifds as u64,
-                    ));
-                }
-                // The decoded offsets count against the byte budget before they are read.
-                state.charge_tag(e.count, core::mem::size_of::<u64>())?;
-                e.read_typed_vec::<u64>(&reader, limits.max_tag_array_bytes)
-                    .map_err(|f| f.at(Some(TAG_SUB_IFDS), offset).into_error())?
-            }
-            None => Vec::new(),
-        };
+        let sub_ifds = super::read_sub_ifds(
+            &reader,
+            &entries,
+            &mut state,
+            visited.len() + stack.len(),
+            limits,
+        )
+        .map_err(|f| f.at(Some(TAG_SUB_IFDS), offset).into_error())?;
         let raw = decode_ifd_tags(&reader, &entries, &mut state, true, offset, &mut missing)?;
         if raw.subfile_type & 5 != 0 {
             parsed_tag_bytes = state.parsed_tag_bytes;
