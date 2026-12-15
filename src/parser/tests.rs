@@ -2983,3 +2983,19 @@ fn owned_tables_preserve_planar_order_and_mask_without_copying() {
         assert_eq!((offsets.as_ptr(), counts.as_ptr()), ptrs);
     }
 }
+
+#[test]
+fn fill_order_preserves_explicit_values_and_defaults_to_msb_first() {
+    for (tag, expected) in [(Some(1u16), 1), (Some(2), 2), (None, 1)] {
+        let mut builder = crate::fixture::RawTiffBuilder::new(16, 16)
+            .tiled(16, 16)
+            .pixels_bytes(vec![0; 256]);
+        if let Some(value) = tag {
+            builder =
+                builder.extra_tag(TAG_FILL_ORDER, TYPE_SHORT, 1, value.to_le_bytes().to_vec());
+        }
+        let index = parse_cog(&builder.build()).unwrap();
+        assert_eq!(index.full_res().fill_order(), expected);
+        assert_eq!(index.into_full_res().into_full_parts().fill_order, expected);
+    }
+}

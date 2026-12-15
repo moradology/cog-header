@@ -104,6 +104,7 @@ impl IfdBuilder {
         let entries = self.tiles.unwrap_or_else(|| vec![(0, 128); n_tiles]);
         let tiles = TileTable::try_from_fn(entries.len() as u64, |i| Ok(entries[i])).unwrap();
         Ifd {
+            fill_order: 1,
             offset: 8,
             width: self.width,
             height: self.height,
