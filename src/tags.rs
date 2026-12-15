@@ -20,6 +20,8 @@ pub const TAG_BITS_PER_SAMPLE: u16 = 258;
 pub const TAG_COMPRESSION: u16 = 259;
 /// `PhotometricInterpretation` (tag 262): color space of the image data.
 pub const TAG_PHOTOMETRIC: u16 = 262;
+/// `FillOrder` (tag 266): bit order within each byte.
+pub const TAG_FILL_ORDER: u16 = 266;
 /// `StripOffsets` (tag 273): byte offset of each strip.
 pub const TAG_STRIP_OFFSETS: u16 = 273;
 /// `SamplesPerPixel` (tag 277): number of components per pixel.

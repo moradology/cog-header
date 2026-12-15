@@ -1021,6 +1021,7 @@ impl MaskIfd {
 /// One image IFD (full resolution or overview) of a TIFF/COG.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ifd {
+    pub(crate) fill_order: u16,
     pub(crate) offset: u64,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -1037,6 +1038,8 @@ pub struct Ifd {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct IfdParts {
+    /// Bit order within each byte, as returned by [`Ifd::fill_order`].
+    pub fill_order: u16,
     /// File offset of the IFD.
     pub offset: u64,
     /// Image width in pixels.
@@ -1058,6 +1061,12 @@ pub struct IfdParts {
 }
 
 impl Ifd {
+    /// TIFF FillOrder (tag 266). 1 means MSB to LSB (the default), 2 means LSB to MSB.
+    #[inline]
+    pub fn fill_order(&self) -> u16 {
+        self.fill_order
+    }
+
     /// Borrow the validated block arrays and their summary.
     pub fn tile_table(&self) -> &TileTable {
         &self.tiles
@@ -1067,6 +1076,7 @@ impl Ifd {
     #[must_use]
     pub fn into_full_parts(self) -> IfdParts {
         IfdParts {
+            fill_order: self.fill_order,
             offset: self.offset,
             width: self.width,
             height: self.height,

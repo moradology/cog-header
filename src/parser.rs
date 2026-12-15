@@ -69,6 +69,7 @@ fn recognized_tag_bit(tag: u16) -> Option<u32> {
         TAG_GDAL_NODATA => 31,
         TAG_LERC_PARAMETERS => 32,
         TAG_RPC_COEFFICIENT => 33,
+        TAG_FILL_ORDER => 34,
         _ => return None,
     })
 }
@@ -970,6 +971,7 @@ struct RawIfdTags<'a> {
     lerc_additional: u64,
     predictor: Predictor,
     photometric: u16,
+    fill_order: u16,
     ycbcr_subsampling: Option<[u16; 2]>,
     ycbcr_coefficients: Option<[(u32, u32); 3]>,
     reference_black_white: Option<[(u32, u32); 6]>,
@@ -1004,6 +1006,7 @@ impl Default for RawIfdTags<'_> {
             lerc_additional: 0,
             predictor: Predictor::None,
             photometric: 1,
+            fill_order: 1,
             ycbcr_subsampling: None,
             ycbcr_coefficients: None,
             reference_black_white: None,
@@ -1194,6 +1197,7 @@ fn decode_tag<'a>(
             raw.compression = Compression::from_code(to_u16(entry.read_u64_scalar(r)?)?);
         }
         TAG_PHOTOMETRIC => raw.photometric = to_u16(entry.read_u64_scalar(r)?)?,
+        TAG_FILL_ORDER => raw.fill_order = to_u16(entry.read_u64_scalar(r)?)?,
         TAG_YCBCR_COEFFICIENTS => {
             if entry.ty == TYPE_RATIONAL && entry.count == 3 {
                 let vals = entry.read_rationals(r, max_tag_bytes)?;
@@ -1911,6 +1915,7 @@ fn finalize_single_ifd(
     };
 
     let ifd = Ifd {
+        fill_order: raw.fill_order,
         offset: ifd_offset,
         width: raw.width,
         height: raw.height,
