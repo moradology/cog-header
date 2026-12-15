@@ -9,6 +9,7 @@
 
 ```sh
 python3 fuzz/gen_seeds.py   # regenerate seeds (Classic/BigTIFF, II/MM, nested SubIFDs)
+mkdir -p fuzz/corpus/grid_ifd_graph
 cargo +nightly fuzz run grid_ifd_graph fuzz/corpus/grid_ifd_graph fuzz/seeds/grid_ifd_graph
 ```
 
