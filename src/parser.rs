@@ -971,7 +971,6 @@ struct RawIfdTags<'a> {
     lerc_additional: u64,
     predictor: Predictor,
     photometric: u16,
-    fill_order: u16,
     ycbcr_subsampling: Option<[u16; 2]>,
     ycbcr_coefficients: Option<[(u32, u32); 3]>,
     reference_black_white: Option<[(u32, u32); 6]>,
@@ -1006,7 +1005,6 @@ impl Default for RawIfdTags<'_> {
             lerc_additional: 0,
             predictor: Predictor::None,
             photometric: 1,
-            fill_order: 1,
             ycbcr_subsampling: None,
             ycbcr_coefficients: None,
             reference_black_white: None,
@@ -1197,7 +1195,17 @@ fn decode_tag<'a>(
             raw.compression = Compression::from_code(to_u16(entry.read_u64_scalar(r)?)?);
         }
         TAG_PHOTOMETRIC => raw.photometric = to_u16(entry.read_u64_scalar(r)?)?,
-        TAG_FILL_ORDER => raw.fill_order = to_u16(entry.read_u64_scalar(r)?)?,
+        TAG_FILL_ORDER => {
+            // TIFF 6.0 defaults to MSB-first. Validate before images and masks diverge.
+            if entry.ty != TYPE_SHORT || entry.count != 1 {
+                return Err(TiffError::corrupt("FillOrder must be a single SHORT").into());
+            }
+            match r.u16_at(entry.value_offset)? {
+                1 => {}
+                2 => return Err(Unsupported::FillOrder(2).into()),
+                _ => return Err(TiffError::corrupt("invalid FillOrder").into()),
+            }
+        }
         TAG_YCBCR_COEFFICIENTS => {
             if entry.ty == TYPE_RATIONAL && entry.count == 3 {
                 let vals = entry.read_rationals(r, max_tag_bytes)?;
@@ -1915,7 +1923,7 @@ fn finalize_single_ifd(
     };
 
     let ifd = Ifd {
-        fill_order: raw.fill_order,
+        fill_order: 1,
         offset: ifd_offset,
         width: raw.width,
         height: raw.height,

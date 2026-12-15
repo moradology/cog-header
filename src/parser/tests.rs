@@ -1661,6 +1661,25 @@ fn parse_cog_big_endian_classic_and_bigtiff_locate_blocks() {
         big_idx.full_res().tile(0, 0, 0).unwrap(),
         data(big_pixel_off, 32)
     );
+
+    // Reuse the inline SHORT for PhotometricInterpretation (also defaults to 1)
+    // so the directory size and strip offsets stay unchanged.
+    for (bytes, start, stride) in [(&mut be_classic, 10, 12), (&mut be_big, 24, 20)] {
+        assert_eq!(parse_cog(bytes).unwrap().full_res().fill_order(), 1);
+        let pos = bytes[start..]
+            .chunks_exact(stride)
+            .position(|entry| entry[..2] == TAG_PHOTOMETRIC.to_be_bytes())
+            .unwrap();
+        let tag = start + pos * stride;
+        bytes[tag..tag + 2].copy_from_slice(&TAG_FILL_ORDER.to_be_bytes());
+        assert_eq!(parse_cog(bytes).unwrap().full_res().fill_order(), 1);
+        let value = tag + if stride == 12 { 8 } else { 12 };
+        bytes[value..value + 2].copy_from_slice(&2u16.to_be_bytes());
+        assert_eq!(
+            parse_cog(bytes).unwrap_err(),
+            TiffError::Unsupported(Unsupported::FillOrder(2))
+        );
+    }
 }
 
 #[test]
@@ -2985,8 +3004,8 @@ fn owned_tables_preserve_planar_order_and_mask_without_copying() {
 }
 
 #[test]
-fn fill_order_preserves_explicit_values_and_defaults_to_msb_first() {
-    for (tag, expected) in [(Some(1u16), 1), (Some(2), 2), (None, 1)] {
+fn fill_order_defaults_to_and_accepts_msb_first() {
+    for tag in [None, Some(1u16)] {
         let mut builder = crate::fixture::RawTiffBuilder::new(16, 16)
             .tiled(16, 16)
             .pixels_bytes(vec![0; 256]);
@@ -2995,7 +3014,31 @@ fn fill_order_preserves_explicit_values_and_defaults_to_msb_first() {
                 builder.extra_tag(TAG_FILL_ORDER, TYPE_SHORT, 1, value.to_le_bytes().to_vec());
         }
         let index = parse_cog(&builder.build()).unwrap();
-        assert_eq!(index.full_res().fill_order(), expected);
-        assert_eq!(index.into_full_res().into_full_parts().fill_order, expected);
+        assert_eq!(index.full_res().fill_order(), 1);
+        assert_eq!(index.into_full_res().into_full_parts().fill_order, 1);
+    }
+}
+
+#[test]
+fn malformed_fill_order_is_corrupt() {
+    for (ty, count, bytes) in [
+        (TYPE_SHORT, 1, vec![0, 0]),
+        (TYPE_SHORT, 1, vec![3, 0]),
+        (TYPE_LONG, 1, vec![1, 0, 0, 0]),
+        (TYPE_SHORT, 0, vec![]),
+        (TYPE_SHORT, 2, vec![1, 0, 2, 0]),
+    ] {
+        let bytes = crate::fixture::RawTiffBuilder::new(1, 1)
+            .extra_tag(TAG_FILL_ORDER, ty, count, bytes)
+            .pixels_u8(&[1])
+            .build();
+        assert!(matches!(
+            parse_cog(&bytes),
+            Err(TiffError::Corrupt {
+                tag: Some(TAG_FILL_ORDER),
+                ifd_offset: Some(8),
+                ..
+            })
+        ));
     }
 }

@@ -11,6 +11,7 @@ struct File {
     bytes: Vec<u8>,
     big: bool,
     ty: u64,
+    fill_order: Option<(u64, u16)>,
 }
 
 impl File {
@@ -22,7 +23,12 @@ impl File {
         };
         bytes.extend_from_slice(&ROOT.to_le_bytes());
         bytes.resize(18432, 0);
-        Self { bytes, big, ty }
+        Self {
+            bytes,
+            big,
+            ty,
+            fill_order: None,
+        }
     }
 
     // One uncompressed strip per square image. The pixel data, transform and
@@ -47,6 +53,10 @@ impl File {
             (278, 4, 1, size),
             (279, 4, 1, len),
         ];
+        if let Some((_, order)) = self.fill_order.filter(|&(offset, _)| offset == at) {
+            tags.push((266, 3, 1, u64::from(order)));
+            tags.sort_by_key(|tag| tag.0);
+        }
         let base = at as usize;
         if !mask {
             self.bytes[base + 512..base + 512 + len as usize].fill(42);
@@ -264,5 +274,35 @@ fn sparse_bigtiff_child_above_four_gib() {
             })
             .unwrap();
         assert_eq!(got.overviews()[0].size(), (1, 1));
+    }
+}
+
+#[test]
+fn fill_order_is_checked_on_each_image_and_mask() {
+    for (big, ty) in [(false, 13), (true, 18)] {
+        for target in [ROOT, A, B] {
+            let mut f = File::new(big, ty);
+            for order in [None, Some(1), Some(2)] {
+                // Main image -> chained overview -> mask SubIFD.
+                f.fill_order = order.map(|value| (target, value));
+                f.ifd(ROOT, 2, 0, &[], A);
+                f.ifd(A, 1, 1, &[B], 0);
+                f.ifd(B, 1, 5, &[], 0);
+                let result = parse_cog(&f.bytes);
+                if order == Some(2) {
+                    let err = result.unwrap_err();
+                    assert_eq!(
+                        err,
+                        TiffError::Unsupported(cog_header::Unsupported::FillOrder(2))
+                    );
+                    assert!(err.to_string().contains("FillOrder=2"));
+                } else {
+                    let index = result.unwrap();
+                    assert_eq!(index.full_res().fill_order(), 1);
+                    assert_eq!(index.overviews()[0].fill_order(), 1);
+                    assert!(index.overviews()[0].mask().is_some());
+                }
+            }
+        }
     }
 }

@@ -52,6 +52,9 @@ pub enum Unsupported {
     /// Bands with different `BitsPerSample` or `SampleFormat` values.
     #[error("bands with heterogeneous BitsPerSample or SampleFormat")]
     HeterogeneousBands,
+    /// Least-significant-bit-first `FillOrder` (tag 266).
+    #[error("FillOrder={0} (tag 266), only MSB-first (1) is supported")]
+    FillOrder(u16),
     /// `Predictor` (tag 317) code other than 1, 2 or 3.
     #[error("predictor code {0}")]
     Predictor(u16),
