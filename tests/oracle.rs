@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use cog_header::{CogIndex, Ifd, ParseLimits, TileLocation, parse_cog, parse_grids};
+use cog_header::{CogIndex, Ifd, ParseLimits, TiffError, TileLocation, parse_cog, parse_grids};
 
 type Fields = BTreeMap<String, String>;
 
@@ -24,11 +24,26 @@ fn transform_str(ifd: &Ifd) -> Option<String> {
 }
 
 fn blocks(out: &mut Fields, prefix: &str, ifd: &Ifd) {
-    let (across, down) = ifd.tile_grid();
-    for band in 0..ifd.plane_count() {
+    emit_blocks(
+        out,
+        prefix,
+        ifd.tile_grid(),
+        ifd.plane_count(),
+        |x, y, band| ifd.tile(x, y, band),
+    );
+}
+
+fn emit_blocks(
+    out: &mut Fields,
+    prefix: &str,
+    (across, down): (u32, u32),
+    planes: u16,
+    tile: impl Fn(u32, u32, u16) -> Result<TileLocation, TiffError>,
+) {
+    for band in 0..planes {
         for ty in 0..down {
             for tx in 0..across {
-                let v = match ifd.tile(tx, ty, band) {
+                let v = match tile(tx, ty, band) {
                     Ok(TileLocation::Data(r)) => format!("{} {}", r.start(), r.len()),
                     Ok(TileLocation::Sparse) => "sparse".to_owned(),
                     Err(e) => format!("error: {e}"),
@@ -92,10 +107,6 @@ fn actual_cog(index: &CogIndex) -> Fields {
         "dtype".into(),
         dtype.split(' ').next().unwrap_or_default().to_owned(),
     );
-    o.insert(
-        "mask".into(),
-        if full.mask().is_some() { "yes" } else { "no" }.into(),
-    );
     for (i, l) in index.levels().enumerate() {
         let p = format!("level.{i}");
         o.insert(
@@ -117,6 +128,22 @@ fn actual_cog(index: &CogIndex) -> Fields {
             o.insert(format!("{p}.transform"), t);
         }
         blocks(&mut o, &p, l);
+
+        let mp = format!("{p}.mask");
+        if let Some(mask) = l.mask() {
+            let (w, h) = mask.size();
+            let (bw, bh) = mask.layout().block_size();
+            o.insert(format!("{mp}.size"), format!("{w} {h}"));
+            o.insert(format!("{mp}.block"), format!("{bw} {bh}"));
+            o.insert(
+                format!("{mp}.chunking"),
+                mask.layout().chunking().to_string(),
+            );
+            emit_blocks(&mut o, &mp, mask.tile_grid(), 1, |x, y, _| mask.tile(x, y));
+            o.insert(mp, "yes".into());
+        } else {
+            o.insert(mp, "no".into());
+        }
     }
     o
 }
