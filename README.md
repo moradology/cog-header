@@ -2,6 +2,19 @@
 
 A sans-IO parser for Classic TIFF, BigTIFF, and Cloud Optimized GeoTIFF (COG) headers. Give it header bytes; it returns a `CogIndex` with image layout, overviews, masks, GeoKeys, GCPs, RPCs, and the exact byte range of every tile. It never performs I/O and never decodes pixels.
 
+## Installation
+
+```sh
+cargo add cog-header
+```
+
+Or add this to your `Cargo.toml`:
+
+```toml
+[dependencies]
+cog-header = "0.2"
+```
+
 ## Example
 
 In memory:
@@ -74,11 +87,7 @@ fn open(fetch: impl Fn(ByteRange) -> Vec<u8>) -> Result<CogIndex, TiffError> {
 
 ## What this is not
 
-**Header and metadata parser only.** No pixel codecs, no predictor math (see `tiff-predictor`), and no GeoTIFF writer. If you want to decode local TIFF images end to end, use `tiff`.
-
-## What this is not
-
-**Header and metadata parser only.** No pixel codecs, no predictor math (see `tiff-predictor`), and no GeoTIFF writer. If you want to decode local TIFF images end to end, use `tiff`.
+**Header and metadata parser only.** No pixel codecs, no predictor math (see [`deltiff`](https://github.com/moradology/deltiff)), and no GeoTIFF writer. If you want to decode local TIFF images end to end, use `tiff`.
 
 ## Releasing and fuzzing
 
