@@ -1061,7 +1061,7 @@ pub struct IfdParts {
 }
 
 impl Ifd {
-    /// TIFF FillOrder (tag 266). 1 means MSB to LSB (the default), 2 means LSB to MSB.
+    /// TIFF FillOrder (tag 266). The parser accepts only MSB-first (1, the default).
     #[inline]
     pub fn fill_order(&self) -> u16 {
         self.fill_order
