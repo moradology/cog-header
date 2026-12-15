@@ -688,6 +688,7 @@ impl fmt::Display for Chunking {
 /// Non-default YCbCr-to-RGB conversion parameters from TIFF tags 529 (`YCbCrCoefficients`) and
 /// 532 (`ReferenceBlackWhite`), stored as exact TIFF `RATIONAL` `(numerator, denominator)` pairs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct YCbCrParams {
     /// `YCbCrCoefficients` (tag 529): `[LumaRed, LumaGreen, LumaBlue]`.
     pub coefficients: [(u32, u32); 3],

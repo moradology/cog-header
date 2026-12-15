@@ -14,6 +14,7 @@ pub use pure_proj_core::{Affine2D, GeoKeys};
 
 /// Order of a nonlinear [`GcpPoly`] warp (order-1 fits are represented as exact affines).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum PolyOrder {
     /// Second order: 6 terms, needs at least 6 GCPs.
     Quadratic,
