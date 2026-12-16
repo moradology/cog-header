@@ -820,6 +820,64 @@ fn parse_gdal_nodata_matches_gdal_atof_semantics() {
     assert_eq!(parse_gdal_nodata("ééé"), None);
 }
 
+#[test]
+fn parse_gdal_nodata_decimal_comma_prefixes() {
+    for (raw, expected) in [
+        ("-9999,5", -9999.5),
+        (",5", 0.5),
+        ("-0,25", -0.25),
+        ("1,5e-3", 0.0015),
+        (" \t+1,25E+2px", 125.0),
+        ("1,e2", 100.0),
+        ("12,3e-", 12.3),
+        ("3,5junk", 3.5),
+        ("1,5\0e2", 1.5),
+        // CPLAtofM uses the first separator as a decimal, never as digit grouping.
+        ("1,234,567", 1.234),
+        ("1,234.56", 1.234),
+        ("1.234,56", 1.234),
+        ("1,,2", 1.0),
+        ("1e2,3", 100.0),
+    ] {
+        assert_eq!(parse_gdal_nodata(raw), Some(expected), "{raw:?}");
+    }
+    for raw in [",", "+,e2", ",,5"] {
+        assert_eq!(parse_gdal_nodata(raw), None, "{raw:?}");
+    }
+    assert!(parse_gdal_nodata("-0,0").unwrap().is_sign_negative());
+}
+
+#[test]
+fn decimal_comma_search_counts_leading_whitespace_and_sign() {
+    // GDAL 3.12.2 CPLAtofM checks byte offsets 0..50, then defaults to a dot.
+    for (spaces, expected) in [(47, -1.5), (48, -1.0)] {
+        let raw = format!("{}-1,5", " ".repeat(spaces));
+        assert_eq!(parse_gdal_nodata(&raw), Some(expected));
+        let buf = build_minimal_tiff_with_tags(1, Some(&raw));
+        let idx = parse_cog(&buf).unwrap();
+        assert_eq!(idx.nodata().unwrap().as_f64(), Some(expected));
+    }
+}
+
+#[test]
+fn decimal_comma_in_float32_nodata_and_band_calibration() {
+    let xml = r#"<GDALMetadata>
+        <Item name="OFFSET" sample="0" role="offset">2,5</Item>
+        <Item name="SCALE" sample="0" role="scale">3,25</Item>
+    </GDALMetadata>"#;
+    let buf = crate::fixture::RawTiffBuilder::new(1, 1)
+        .nodata("-9999,5")
+        .gdal_metadata(xml)
+        .pixels_f32(&[-9999.5])
+        .build();
+    let idx = parse_cog(&buf).unwrap();
+    let nd = idx.nodata().unwrap();
+    assert_eq!(nd.raw(), "-9999,5");
+    assert_eq!(nd.value(), Some(NodataValue::Float(-9999.5)));
+    let band = idx.band(0).unwrap();
+    assert_eq!((band.offset(), band.scale()), (2.5, 3.25));
+}
+
 fn build_minimal_tiff_with_tags(photometric: u16, gdal_nodata: Option<&str>) -> Vec<u8> {
     let spp: u16 = if matches!(photometric, 2 | 6 | 8..=10) {
         3

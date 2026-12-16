@@ -26,6 +26,21 @@ fn gdal_metadata_handles_self_closing_items_and_non_default_domains() {
 }
 
 #[test]
+fn decimal_comma_calibration_uses_finite_numeric_prefixes() {
+    let xml = r#"<GDALMetadata>
+        <Item name="SCALE" role="scale" sample="0">1,5e-3</Item>
+        <Item name="OFFSET" role="offset" sample="0"> -0,25px</Item>
+        <Item name="SCALE" role="scale" sample="1">,5</Item>
+        <Item name="OFFSET" role="offset" sample="1">2,5,7</Item>
+        <Item name="SCALE" role="scale" sample="1">1,5e999</Item>
+        <Item name="OFFSET" role="offset" sample="1">,</Item>
+    </GDALMetadata>"#;
+    let bands = parse_bands(xml, 2);
+    assert_eq!((bands[0].scale, bands[0].offset), (0.0015, -0.25));
+    assert_eq!((bands[1].scale, bands[1].offset), (0.5, 2.5));
+}
+
+#[test]
 fn oversized_gdal_metadata_name_is_skipped() {
     let huge_name = "K".repeat(8192);
     let xml = format!(
