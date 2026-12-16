@@ -1,6 +1,7 @@
 //! TIFF / BigTIFF header and IFD parsing over contiguous or sparse bytes, plus GTG multi-grid
 //! traversal ([`gtg`]).
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeSet;
 
 use crate::buffer::{HeaderBuffer, ParseLimits};
@@ -438,7 +439,11 @@ impl TagEntry {
         Ok(out)
     }
 
-    fn read_ascii(&self, r: &Reader<'_>, max_tag_array_bytes: u64) -> Result<String, Fault> {
+    fn read_ascii<'a>(
+        &self,
+        r: &Reader<'a>,
+        max_tag_array_bytes: u64,
+    ) -> Result<Cow<'a, str>, Fault> {
         if !matches!(self.ty, TYPE_ASCII | TYPE_BYTE | TYPE_UNDEFINED) {
             return Err(TiffError::corrupt("unexpected TIFF field type for ASCII tag").into());
         }
@@ -449,7 +454,7 @@ impl TagEntry {
         }
         let bytes = r.need(self.value_offset, self.count)?;
         let trimmed = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
-        Ok(String::from_utf8_lossy(trimmed).trim().to_string())
+        Ok(String::from_utf8_lossy(trimmed))
     }
 
     fn read_bytes(&self, r: &Reader<'_>, max_tag_array_bytes: u64) -> Result<Box<[u8]>, Fault> {
@@ -1034,13 +1039,15 @@ impl Default for RawIfdTags<'_> {
 /// - Recognizes case-insensitive `nan`, `inf`, and `infinity` prefixes (provided the
 ///   immediately following byte is not ASCII alphabetic, so words like `"info"` are not
 ///   misread as infinity).
-/// - Otherwise scans the longest leading decimal floating-point prefix
-///   `[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?` (rolling back an incomplete exponent with
-///   no digits, matching C `strtod`).
+/// - Accepts one decimal point or comma. Like GDAL's `CPLAtofM`, a comma must occur
+///   within the first 50 bytes, including leading whitespace and sign. A second
+///   separator ends the number, so `"1,234.56"` yields `1.234`.
+/// - Includes an optional `e` or `E` exponent only if its optional sign is followed by digits.
 /// - Returns `None` when the string is empty or has no numeric prefix (e.g. `"none"`).
 #[must_use]
 pub fn parse_gdal_nodata(raw: &str) -> Option<f64> {
-    let trimmed = raw.split('\0').next().unwrap_or(raw).trim_start();
+    let raw = raw.split('\0').next().unwrap_or(raw);
+    let trimmed = raw.trim_start();
     if trimmed.is_empty() {
         return None;
     }
@@ -1083,7 +1090,10 @@ pub fn parse_gdal_nodata(raw: &str) -> Option<f64> {
         has_digits = true;
         i += 1;
     }
-    if i < rbytes.len() && rbytes[i] == b'.' {
+    // CPLAtofM defaults to a dot if its 50-byte delimiter search finds nothing.
+    let separator_pos = raw.len() - rbytes.len() + i;
+    let decimal_comma = rbytes.get(i) == Some(&b',') && separator_pos < 50;
+    if decimal_comma || rbytes.get(i) == Some(&b'.') {
         i += 1;
         while i < rbytes.len() && rbytes[i].is_ascii_digit() {
             has_digits = true;
@@ -1108,7 +1118,12 @@ pub fn parse_gdal_nodata(raw: &str) -> Option<f64> {
         }
     }
 
-    trimmed[..sign_len + i].parse::<f64>().ok()
+    let prefix = &trimmed[..sign_len + i];
+    if decimal_comma {
+        prefix.replace(',', ".").parse().ok()
+    } else {
+        prefix.parse().ok()
+    }
 }
 
 #[inline]
@@ -1399,7 +1414,7 @@ fn decode_tag<'a>(
         }
         TAG_GDAL_METADATA if is_first_image_ifd => {
             state.charge_tag(entry.count, 1)?;
-            raw.gdal_metadata_xml = Some(entry.read_ascii(r, max_tag_bytes)?);
+            raw.gdal_metadata_xml = Some(entry.read_ascii(r, max_tag_bytes)?.trim().to_owned());
         }
         TAG_GDAL_NODATA if is_first_image_ifd => {
             state.charge_tag(entry.count, 1)?;

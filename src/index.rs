@@ -74,7 +74,7 @@ pub enum NodataValue {
     Int(i64),
     /// An integer above `i64::MAX` (exact).
     UInt(u64),
-    /// Anything else with a C-`strtod` numeric prefix, including `nan` and `inf`.
+    /// Other numeric prefixes accepted by [`crate::parse_gdal_nodata`], including `nan` and `inf`.
     Float(f64),
 }
 
@@ -107,7 +107,8 @@ impl Nodata {
         } else if let Ok(v) = clean.parse::<u64>() {
             Some(NodataValue::UInt(v))
         } else {
-            crate::parser::parse_gdal_nodata(clean).map(NodataValue::Float)
+            // GDAL counts leading whitespace when looking for a decimal comma.
+            crate::parser::parse_gdal_nodata(raw).map(NodataValue::Float)
         };
         Some(Self {
             raw: clean.to_owned(),
