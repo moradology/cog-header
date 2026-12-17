@@ -1,5 +1,5 @@
 //! Independent wire fixtures for incremental IFD reads.
-use cog_header::{HeaderBuffer, Parse, ParseLimits, TiffError, Unsupported, parse_cog};
+use cog_header::{HeaderBuffer, Parse, TiffError, Unsupported, parse_cog};
 
 const STRIDE: usize = 8192;
 
@@ -76,11 +76,11 @@ fn separated_pages_take_one_wave_each() {
         let expected = parse_cog(&file).unwrap();
         assert_eq!(expected.levels().len(), 1);
         let mut buf = HeaderBuffer::new();
-        buf.insert(0, &file[..16]);
+        buf.insert(0, &file[..16]).unwrap();
         let mut waves = 0;
-        let limits = ParseLimits::default();
+
         let got = buf
-            .parse_blocking(&limits, |ranges| {
+            .parse_blocking(|ranges| {
                 waves += 1;
                 let base = (waves * STRIDE) as u64;
                 assert_eq!(ranges.len(), 1);
@@ -108,7 +108,7 @@ fn tail_ifd_accepts_short_eof_only_for_optional_bytes() {
     for big in [false, true] {
         let file = stack(big, 1, 0);
         let eof = file.len() as u64;
-        let limits = ParseLimits::default();
+
         for known in [false, true] {
             for cut in [0, 1, file.len() - STRIDE - 1] {
                 let end = eof - cut as u64;
@@ -117,9 +117,9 @@ fn tail_ifd_accepts_short_eof_only_for_optional_bytes() {
                 } else {
                     HeaderBuffer::new()
                 };
-                buf.insert(0, &file[..16]);
+                buf.insert(0, &file[..16]).unwrap();
                 let result = (|| {
-                    let Parse::Incomplete(rs) = buf.parse(&limits)? else {
+                    let Parse::Incomplete(rs) = buf.parse()? else {
                         panic!("missing IFD")
                     };
                     assert_eq!(rs.len(), 1);
@@ -127,7 +127,7 @@ fn tail_ifd_accepts_short_eof_only_for_optional_bytes() {
                     assert_eq!(r.start(), STRIDE as u64);
                     assert_eq!(r.end(), if known { end } else { STRIDE as u64 + 1024 });
                     buf.insert_range(r, &file[STRIDE..end as usize])?;
-                    buf.parse(&limits)
+                    buf.parse()
                 })();
                 if cut == 0 {
                     assert_eq!(result.unwrap(), Parse::Complete(parse_cog(&file).unwrap()));
@@ -152,10 +152,10 @@ fn large_ifd_fetches_only_the_remaining_bytes() {
     for big in [false, true] {
         let file = stack(big, 1, 100);
         let mut buf = HeaderBuffer::new();
-        buf.insert(0, &file[..16]);
+        buf.insert(0, &file[..16]).unwrap();
         let mut requests = Vec::new();
         let got = buf
-            .parse_blocking(&ParseLimits::default(), |ranges| {
+            .parse_blocking(|ranges| {
                 assert_eq!(ranges.len(), 1);
                 let r = ranges[0].clone();
                 requests.push(r.clone());

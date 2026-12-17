@@ -141,6 +141,19 @@ impl fmt::Display for ByteRange {
     }
 }
 
+/// A tile or strip in TIFF storage order, including sparse blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Tile {
+    /// Zero-based column.
+    pub tx: u32,
+    /// Zero-based row.
+    pub ty: u32,
+    /// Zero-based band for planar images, or zero for chunky images and masks.
+    pub plane: u16,
+    /// Stored bytes, or `None` for a sparse block.
+    pub bytes: Option<ByteRange>,
+}
+
 /// Location of a tile within a TIFF/COG byte stream, returned by [`Ifd::tile`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TileLocation {
@@ -1005,7 +1018,7 @@ impl MaskIfd {
             .and_then(|(ty, across)| ty.checked_mul(across))
             .and_then(|row| row.checked_add(usize::try_from(tx).ok()?))
             .ok_or_else(out_of_range)?;
-        self.tiles.get(idx).ok_or_else(out_of_range)?.location()
+        self.tiles.get(idx).ok_or_else(out_of_range)
     }
 
     /// Iterate every stored mask block in row-major `(ty, tx)` order without per-tile bounds
@@ -1013,9 +1026,8 @@ impl MaskIfd {
     #[inline]
     pub fn tiles(
         &self,
-    ) -> impl ExactSizeIterator<Item = TileLocation> + DoubleEndedIterator + FusedIterator + '_
-    {
-        self.tiles.locations()
+    ) -> impl ExactSizeIterator<Item = Tile> + DoubleEndedIterator + FusedIterator + '_ {
+        self.tiles.tiles(self.tiles_across, self.tiles_down)
     }
 }
 
@@ -1208,7 +1220,7 @@ impl Ifd {
             return Err(out_of_range());
         }
         let idx = self.tile_index(tx, ty, band).ok_or_else(out_of_range)?;
-        self.tiles.get(idx).ok_or_else(out_of_range)?.location()
+        self.tiles.get(idx).ok_or_else(out_of_range)
     }
 
     /// Iterate every stored block in table order without per-tile bounds checking.
@@ -1219,9 +1231,8 @@ impl Ifd {
     #[inline]
     pub fn tiles(
         &self,
-    ) -> impl ExactSizeIterator<Item = TileLocation> + DoubleEndedIterator + FusedIterator + '_
-    {
-        self.tiles.locations()
+    ) -> impl ExactSizeIterator<Item = Tile> + DoubleEndedIterator + FusedIterator + '_ {
+        self.tiles.tiles(self.tiles_across, self.tiles_down)
     }
 
     /// Linear index into `tiles` with checked arithmetic (no bounds check).

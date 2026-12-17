@@ -1,4 +1,4 @@
-use super::{ByteRange, TiffError, TileLocation};
+use super::{ByteRange, TiffError, Tile, TileLocation};
 use crate::prelude::*;
 use core::iter::FusedIterator;
 
@@ -105,40 +105,41 @@ impl TileTable {
         })
     }
 
-    pub(super) fn get(&self, idx: usize) -> Option<TileEntry> {
-        Some(TileEntry {
-            offset: *self.offsets.get(idx)?,
-            len: self.byte_counts[idx],
-        })
+    pub(super) fn get(&self, idx: usize) -> Option<TileLocation> {
+        Some(location(*self.offsets.get(idx)?, self.byte_counts[idx]))
     }
 
-    pub(super) fn locations(
+    pub(super) fn tiles(
         &self,
-    ) -> impl ExactSizeIterator<Item = TileLocation> + DoubleEndedIterator + FusedIterator + '_
-    {
+        across: u32,
+        down: u32,
+    ) -> impl ExactSizeIterator<Item = Tile> + DoubleEndedIterator + FusedIterator + '_ {
         self.offsets
             .iter()
             .zip(self.byte_counts.iter())
-            .map(|(&offset, &len)| {
-                TileEntry { offset, len }
-                    .location()
-                    .unwrap_or(TileLocation::Sparse)
+            .enumerate()
+            .map(move |(i, (&offset, &len))| {
+                let row = i / across as usize;
+                Tile {
+                    tx: (i % across as usize) as u32,
+                    ty: (row % down as usize) as u32,
+                    plane: (row / down as usize) as u16,
+                    bytes: location(offset, len).byte_range(),
+                }
             })
     }
 }
 
-pub(super) struct TileEntry {
-    offset: u64,
-    len: u32,
-}
-
-impl TileEntry {
-    pub(super) fn location(self) -> Result<TileLocation, TiffError> {
-        if self.len == 0 {
-            return Ok(TileLocation::Sparse);
-        }
-        ByteRange::from_offset_len(self.offset, u64::from(self.len))
-            .map(TileLocation::Data)
-            .ok_or(TiffError::corrupt("tile byte range overflows u64"))
+// Only called with paired entries from an immutable table. try_from_fn checked
+// every nonempty range for overflow before storing it.
+fn location(start: u64, len: u32) -> TileLocation {
+    if len == 0 {
+        return TileLocation::Sparse;
     }
+    let end = start + u64::from(len);
+    TileLocation::Data(ByteRange {
+        start,
+        end,
+        required_end: end,
+    })
 }

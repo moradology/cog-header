@@ -8,7 +8,7 @@ use crate::buffer::{HeaderBuffer, ParseLimits};
 use crate::error::{Fault, TiffError, Unsupported};
 use crate::gdal_meta::{extract_gdal_rpc_items, parse_gdal_metadata};
 use crate::geo::{Affine2D, GeoKeys, PixelTransform};
-use crate::index::{CogIndex, GeorefSource, Nodata, OwnedBand, RpcState};
+use crate::index::{Band, CogIndex, GeorefSource, Nodata, RpcState};
 #[allow(unused_imports)]
 use crate::prelude::*;
 use crate::tags::*;
@@ -753,7 +753,7 @@ fn parse_ifd_entries(
 /// [`TiffError::Truncated`] when an IFD or tag array lies beyond `bytes.len()` (retry with a
 /// longer prefix); any other [`TiffError`] for invalid or unsupported input.
 pub fn parse_cog(bytes: &[u8]) -> Result<CogIndex, TiffError> {
-    parse_cog_with_limits(bytes, &ParseLimits::default())
+    parse_cog_with_limits(bytes, ParseLimits::default())
 }
 
 /// Parse a TIFF/BigTIFF header, every image IFD, GeoKeys, and block tables from a contiguous
@@ -767,7 +767,7 @@ pub fn parse_cog(bytes: &[u8]) -> Result<CogIndex, TiffError> {
 /// [`TiffError::Truncated`] when an IFD or tag array lies beyond `bytes.len()` (retry with a
 /// longer prefix); [`TiffError::LimitExceeded`] past `limits`; any other [`TiffError`] for
 /// invalid or unsupported input.
-pub fn parse_cog_with_limits(bytes: &[u8], limits: &ParseLimits) -> Result<CogIndex, TiffError> {
+pub fn parse_cog_with_limits(bytes: &[u8], limits: ParseLimits) -> Result<CogIndex, TiffError> {
     match parse_inner(Backing::Contiguous(bytes), limits)? {
         Ok(index) => Ok(index),
         // A contiguous backing reports shortfalls as `Truncated` itself; never reached.
@@ -782,7 +782,7 @@ pub fn parse_cog_with_limits(bytes: &[u8], limits: &ParseLimits) -> Result<CogIn
 /// possibly overlapping resident bytes).
 pub(crate) fn parse_sparse(
     chunks: &[(u64, Vec<u8>)],
-    limits: &ParseLimits,
+    limits: ParseLimits,
 ) -> Result<Result<CogIndex, Vec<ByteRange>>, TiffError> {
     parse_inner(Backing::Sparse(chunks), limits)
 }
@@ -854,7 +854,7 @@ struct CogParseState {
     color_map: Option<Vec<[u8; 4]>>,
     tiepoints: Vec<f64>,
     /// Per-band records built (and charged) by `charge_index_finalization`.
-    bands: Option<Vec<OwnedBand>>,
+    bands: Option<Vec<Band>>,
     /// Transform and size of the full-resolution image, scaled for each overview.
     base_transform: Option<PixelTransform>,
     base_size: (u32, u32),
@@ -869,13 +869,13 @@ struct CogParseState {
 }
 
 impl CogParseState {
-    fn new(limits: &ParseLimits) -> Self {
+    fn new(limits: ParseLimits) -> Self {
         Self::with_budget(limits, 0, 0)
     }
 
     /// State that continues charging against an existing budget (e.g. across GTG grids), so the
     /// limit bounds the aggregate of every index built from one traversal.
-    fn with_budget(limits: &ParseLimits, parsed_tag_bytes: usize, total_meta_bytes: usize) -> Self {
+    fn with_budget(limits: ParseLimits, parsed_tag_bytes: usize, total_meta_bytes: usize) -> Self {
         Self {
             ifds: Vec::with_capacity(8),
             mask_ifds: Vec::new(),
@@ -942,8 +942,8 @@ impl CogParseState {
             .ifds
             .first()
             .map_or(0, |i| usize::from(i.layout.samples_per_pixel));
-        self.charge_meta_bytes(n_bands.saturating_mul(core::mem::size_of::<OwnedBand>()))?;
-        let mut bands = vec![OwnedBand::default(); n_bands];
+        self.charge_meta_bytes(n_bands.saturating_mul(core::mem::size_of::<Band>()))?;
+        let mut bands = vec![Band::default(); n_bands];
         if let Some(xml) = &self.gdal_metadata_xml {
             let mut remaining = self.meta_limit.saturating_sub(self.total_meta_bytes);
             let before = remaining;
@@ -1051,7 +1051,7 @@ impl Default for RawIfdTags<'_> {
 /// - Includes an optional `e` or `E` exponent only if its optional sign is followed by digits.
 /// - Returns `None` when the string is empty or has no numeric prefix (e.g. `"none"`).
 #[must_use]
-pub fn parse_gdal_nodata(raw: &str) -> Option<f64> {
+pub(crate) fn parse_gdal_nodata(raw: &str) -> Option<f64> {
     let raw = raw.split('\0').next().unwrap_or(raw);
     let trimmed = raw.trim_start();
     if trimmed.is_empty() {
@@ -2145,7 +2145,7 @@ fn read_sub_ifds(
     entries: &[TagEntry],
     state: &mut CogParseState,
     known_ifds: usize,
-    limits: &ParseLimits,
+    limits: ParseLimits,
 ) -> Result<Vec<u64>, Fault> {
     let Some(entry) = entries.iter().find(|e| e.tag == TAG_SUB_IFDS) else {
         return Ok(Vec::new());
@@ -2166,7 +2166,7 @@ fn read_sub_ifds(
 /// `Ok(Err(ranges))` lists bytes to fetch before the index can be built.
 fn parse_inner(
     backing: Backing<'_>,
-    limits: &ParseLimits,
+    limits: ParseLimits,
 ) -> Result<Result<CogIndex, Vec<ByteRange>>, TiffError> {
     let header = match parse_tiff_header(backing) {
         Ok(h) => h,

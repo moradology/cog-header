@@ -149,7 +149,7 @@ fn actual_cog(index: &CogIndex) -> Fields {
 }
 
 fn actual_grids(bytes: &[u8]) -> Fields {
-    let grids = parse_grids(bytes, &ParseLimits::default()).expect("parse_grids");
+    let grids = parse_grids(bytes, ParseLimits::default()).expect("parse_grids");
     let mut o = Fields::new();
     common(&mut o, grids[0].index());
     o.insert("grids".into(), grids.len().to_string());

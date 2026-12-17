@@ -1,5 +1,17 @@
 # Releasing
 
+## Migration to 0.4
+
+- Handle errors from `insert` and `insert_range` with `?`. Both accept slices and owned vectors.
+- Build limits with `ParseLimits::default().with_max_ifds(n)` and pass them by value. Configure `HeaderBuffer::with_limits(file_len, limits)` once, then call `parse()`, `parse_with(fetch)`, or `parse_blocking(fetch)`.
+- Iterate `Tile` records and read `tile.bytes` for the optional range. Indexed lookups still return `TileLocation`.
+- Use `&Band` for borrowed metadata and `index.into_parts().bands` for ownership. Use `into_parts()` for individual fields or `into_levels()` for all image levels.
+- Use `Nodata::parse(raw).and_then(|n| n.as_f64())` for numeric nodata.
+
+## Dependency history
+
+Since 0.2, `Affine2D` and `GeoKeys` are re-exported from `pure-proj-core`. The earlier private repository requirement is obsolete. Both `pure-proj-core` and `pure-proj-sensor` now use registry dependencies.
+
 ## Fuzzing
 
 `fuzz/` is a standalone `cargo-fuzz` crate (not published) with two targets:

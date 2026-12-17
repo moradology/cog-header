@@ -6,11 +6,11 @@ use crate::fixture_gtg::{GtgGridSpec, build_gtg};
 use crate::prelude::*;
 
 fn parse_grid_ifds(bytes: &[u8]) -> Result<Vec<Grid>, TiffError> {
-    parse_grids(bytes, &ParseLimits::default())
+    parse_grids(bytes, ParseLimits::default())
 }
 
 fn parse_grid_ifds_with_limits(bytes: &[u8], limits: ParseLimits) -> Result<Vec<Grid>, TiffError> {
-    parse_grids(bytes, &limits)
+    parse_grids(bytes, limits)
 }
 
 fn is_limit(err: &TiffError, name: &str) -> bool {
@@ -149,7 +149,9 @@ fn metadata_budget_spans_all_grids_with_small_limit() {
     // 20 IFDs x one shared 4 KiB payload: each grid alone fits a 16 KiB budget, the
     // aggregate does not.
     let bytes = shared_payload_tiff(20, 4096, None);
-    let limits = ParseLimits::new(4096, 16 * 1024);
+    let limits = ParseLimits::default()
+        .with_max_ifds(4096)
+        .with_max_metadata_bytes(16 * 1024);
     assert!(parse_grid_ifds_with_limits(&shared_payload_tiff(2, 4096, None), limits).is_ok());
     let err = parse_grid_ifds_with_limits(&bytes, limits).unwrap_err();
     assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
@@ -180,7 +182,13 @@ fn sub_ifd_fan_out_counts_visited_and_pending_against_small_limit() {
     // 3 chained IFDs; the first claims 3 SubIFDs (zero offsets). visited(1) + pending
     // chain(1) + claimed(3) = 5 > 4.
     let bytes = shared_payload_tiff(3, 16, Some((3, 8)));
-    let err = parse_grid_ifds_with_limits(&bytes, ParseLimits::new(4, 1 << 20)).unwrap_err();
+    let err = parse_grid_ifds_with_limits(
+        &bytes,
+        ParseLimits::default()
+            .with_max_ifds(4)
+            .with_max_metadata_bytes(1 << 20),
+    )
+    .unwrap_err();
     assert!(is_limit(&err, "max_ifds"), "got {err:?}");
 }
 
@@ -189,7 +197,13 @@ fn sub_ifd_offsets_are_charged_before_decoding() {
     // 100 claimed SubIFD offsets (800 decoded bytes) against a 64-byte budget, with the
     // offsets past EOF: the budget must trip before any read is attempted.
     let bytes = shared_payload_tiff(1, 16, Some((100, 0x7fff_0000)));
-    let err = parse_grid_ifds_with_limits(&bytes, ParseLimits::new(4096, 64)).unwrap_err();
+    let err = parse_grid_ifds_with_limits(
+        &bytes,
+        ParseLimits::default()
+            .with_max_ifds(4096)
+            .with_max_metadata_bytes(64),
+    )
+    .unwrap_err();
     assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
 }
 
@@ -230,9 +244,21 @@ fn many_band_tiff(bands: u16) -> Vec<u8> {
 fn per_band_vectors_are_charged_to_the_budget() {
     let bytes = many_band_tiff(1000);
     // Generous budget parses; a budget below the ~64 KB of per-band storage must not.
-    let ok = parse_grid_ifds_with_limits(&bytes, ParseLimits::new(4, 1 << 20)).unwrap();
+    let ok = parse_grid_ifds_with_limits(
+        &bytes,
+        ParseLimits::default()
+            .with_max_ifds(4)
+            .with_max_metadata_bytes(1 << 20),
+    )
+    .unwrap();
     assert_eq!(ok[0].index().bands().len(), 1000);
-    let err = parse_grid_ifds_with_limits(&bytes, ParseLimits::new(4, 40_000)).unwrap_err();
+    let err = parse_grid_ifds_with_limits(
+        &bytes,
+        ParseLimits::default()
+            .with_max_ifds(4)
+            .with_max_metadata_bytes(40_000),
+    )
+    .unwrap_err();
     assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
 }
 
@@ -305,12 +331,24 @@ fn sub_ifd_chain_cycles_and_max_ifds_are_bounded() {
         &[None, Some(2), Some(3), None],
         &[Some(1), None, None, None],
     );
-    let grids = parse_grid_ifds_with_limits(&chain4, ParseLimits::new(4, 1 << 20)).unwrap();
+    let grids = parse_grid_ifds_with_limits(
+        &chain4,
+        ParseLimits::default()
+            .with_max_ifds(4)
+            .with_max_metadata_bytes(1 << 20),
+    )
+    .unwrap();
     assert_eq!(grids.len(), 4);
     assert_eq!(grids[1].parent(), Some(0));
     assert_eq!(grids[2].parent(), Some(0));
     assert_eq!(grids[3].parent(), Some(0));
 
-    let err = parse_grid_ifds_with_limits(&chain4, ParseLimits::new(3, 1 << 20)).unwrap_err();
+    let err = parse_grid_ifds_with_limits(
+        &chain4,
+        ParseLimits::default()
+            .with_max_ifds(3)
+            .with_max_metadata_bytes(1 << 20),
+    )
+    .unwrap_err();
     assert!(is_limit(&err, "max_ifds"), "got {err:?}");
 }

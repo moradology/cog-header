@@ -174,10 +174,10 @@ fn multiple_children_and_both_sibling_chains() {
         );
         assert!(expected.full_res().mask().is_some());
         let mut buffer = HeaderBuffer::with_file_len(f.bytes.len() as u64);
-        buffer.insert(0, &f.bytes[..1024]);
+        buffer.insert(0, &f.bytes[..1024]).unwrap();
         let mut reads = Vec::new();
         let got = buffer
-            .parse_blocking(&ParseLimits::default(), |ranges| {
+            .parse_blocking(|ranges| {
                 reads.extend(ranges.clone());
                 Ok::<_, TiffError>(
                     ranges
@@ -194,7 +194,7 @@ fn multiple_children_and_both_sibling_chains() {
         let mut limits = ParseLimits::default();
         limits.max_ifds = 4;
         assert!(matches!(
-            parse_cog_with_limits(&f.bytes, &limits),
+            parse_cog_with_limits(&f.bytes, limits),
             Err(TiffError::LimitExceeded {
                 limit: "max_ifds",
                 ..
@@ -221,10 +221,10 @@ fn cycles_and_invalid_offsets() {
         let eof = f.bytes.len() as u64;
         f.ifd(ROOT, 2, 0, &[eof], 0);
         let mut buffer = HeaderBuffer::with_file_len(eof);
-        buffer.insert(0, &f.bytes);
+        buffer.insert(0, &f.bytes).unwrap();
         for err in [
             parse_cog(&f.bytes).unwrap_err(),
-            buffer.parse(&ParseLimits::default()).unwrap_err(),
+            buffer.parse().unwrap_err(),
         ] {
             assert!(
                 matches!(err,TiffError::Truncated{required,available} if available == eof && required == eof + if big {8} else {2})
@@ -244,12 +244,10 @@ fn cycles_and_invalid_offsets() {
 fn child_count_includes_pending_siblings_before_array_fetch() {
     let mut f = File::new(false, 13);
     f.ifd(ROOT, 8, 0, &[A, B], D);
-    let mut buffer = HeaderBuffer::new();
-    buffer.insert(0, &f.bytes[..1024]);
-    let mut limits = ParseLimits::default();
-    limits.max_ifds = 3;
+    let mut buffer = HeaderBuffer::with_limits(None, ParseLimits::default().with_max_ifds(3));
+    buffer.insert(0, &f.bytes[..1024]).unwrap();
     assert!(matches!(
-        buffer.parse(&limits),
+        buffer.parse(),
         Err(TiffError::LimitExceeded {
             limit: "max_ifds",
             actual: 4,
@@ -266,9 +264,9 @@ fn sparse_bigtiff_child_above_four_gib() {
         f.ifd(ROOT, 2, 0, &[high], 0);
         f.ifd(A, 1, 1, &[], 0);
         let mut buffer = HeaderBuffer::new();
-        buffer.insert(0, &f.bytes[..1024]);
+        buffer.insert(0, &f.bytes[..1024]).unwrap();
         let got = buffer
-            .parse_blocking(&ParseLimits::default(), |ranges| {
+            .parse_blocking(|ranges| {
                 assert_eq!(ranges, vec![high..high + 1024]);
                 Ok::<_, TiffError>(vec![f.bytes[A as usize..A as usize + 1024].to_vec()])
             })

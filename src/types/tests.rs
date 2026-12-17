@@ -392,7 +392,15 @@ fn ifd_and_mask_tiles_iterators_match_indexed_lookup() {
         vec![100, 0, 300, 500],
         vec![128, 0, 200, 256],
     );
-    let got: Vec<_> = chunky.tiles().collect();
+    let got: Vec<_> = chunky
+        .tiles()
+        .map(|tile| {
+            assert_eq!(tile.plane, 0);
+            let loc = chunky.tile(tile.tx, tile.ty, tile.plane).unwrap();
+            assert_eq!(tile.bytes, loc.byte_range());
+            loc
+        })
+        .collect();
     assert_eq!(chunky.tiles().len(), 4);
     assert_eq!(
         got,
@@ -403,7 +411,15 @@ fn ifd_and_mask_tiles_iterators_match_indexed_lookup() {
             data(500, 256),
         ]
     );
-    assert_eq!(chunky.tiles().next_back(), Some(data(500, 256)));
+    assert_eq!(
+        chunky.tiles().next_back(),
+        Some(Tile {
+            tx: 1,
+            ty: 1,
+            plane: 0,
+            bytes: data(500, 256).byte_range()
+        })
+    );
 
     let planar = sample_ifd(
         PlanarConfig::Planar,
@@ -416,7 +432,12 @@ fn ifd_and_mask_tiles_iterators_match_indexed_lookup() {
     for band in 0..planar.plane_count() {
         for ty in 0..2 {
             for tx in 0..2 {
-                expected.push(planar.tile(tx, ty, band).unwrap());
+                expected.push(Tile {
+                    tx,
+                    ty,
+                    plane: band,
+                    bytes: planar.tile(tx, ty, band).unwrap().byte_range(),
+                });
             }
         }
     }

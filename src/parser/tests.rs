@@ -25,9 +25,9 @@ fn data(start: u64, len: u64) -> TileLocation {
 /// the number of fetch rounds.
 fn parse_incrementally(file: &[u8], initial: usize) -> (Result<CogIndex, TiffError>, usize) {
     let mut buf = HeaderBuffer::new();
-    buf.insert(0, &file[..initial.min(file.len())]);
+    buf.insert(0, &file[..initial.min(file.len())]).unwrap();
     for round in 0..64 {
-        match buf.parse(&ParseLimits::default()) {
+        match buf.parse() {
             Ok(Parse::Complete(index)) => return (Ok(index), round),
             Ok(Parse::Incomplete(ranges)) => {
                 assert!(!ranges.is_empty());
@@ -35,7 +35,7 @@ fn parse_incrementally(file: &[u8], initial: usize) -> (Result<CogIndex, TiffErr
                 for r in ranges {
                     let end = (r.end() as usize).min(file.len());
                     let start = (r.start() as usize).min(end);
-                    buf.insert(r.start(), &file[start..end]);
+                    buf.insert(r.start(), &file[start..end]).unwrap();
                 }
                 assert!(
                     buf.resident_len() > before,
@@ -1259,14 +1259,15 @@ fn ignored_secondary_page_with_corrupt_width_type_is_equivalent_incremental_and_
     );
 
     let mut buf = HeaderBuffer::new();
-    buf.insert(0, &tiff[..hole_start]);
-    buf.insert(hole_end as u64, &tiff[hole_end..]);
-    match buf.parse(&ParseLimits::default()) {
+    buf.insert(0, &tiff[..hole_start]).unwrap();
+    buf.insert(hole_end as u64, &tiff[hole_end..]).unwrap();
+    match buf.parse() {
         Ok(Parse::Incomplete(ranges)) => assert!(!ranges.is_empty()),
         other => panic!("expected Incomplete with a hole in IFD 0, got {other:?}"),
     }
-    buf.insert(hole_start as u64, &tiff[hole_start..hole_end]);
-    match buf.parse(&ParseLimits::default()) {
+    buf.insert(hole_start as u64, &tiff[hole_start..hole_end])
+        .unwrap();
+    match buf.parse() {
         Ok(Parse::Complete(idx)) => assert_eq!(idx, full.unwrap()),
         other => panic!("incremental parse diverged from parse_cog: {other:?}"),
     }
@@ -1325,9 +1326,9 @@ fn ignored_secondary_page_with_out_of_line_subfile_type_is_equivalent_incrementa
     let full = parse_cog(&tiff).expect("ignored secondary page must not be validated");
 
     let mut buf = HeaderBuffer::new();
-    buf.insert(0, &tiff[..hole_start]);
-    buf.insert(hole_end as u64, &tiff[hole_end..]);
-    match buf.parse(&ParseLimits::default()) {
+    buf.insert(0, &tiff[..hole_start]).unwrap();
+    buf.insert(hole_end as u64, &tiff[hole_end..]).unwrap();
+    match buf.parse() {
         Ok(Parse::Incomplete(ranges)) => {
             assert_eq!(
                 ranges,
@@ -1336,8 +1337,9 @@ fn ignored_secondary_page_with_out_of_line_subfile_type_is_equivalent_incrementa
         }
         other => panic!("expected Incomplete requesting out-of-line NewSubfileType, got {other:?}"),
     }
-    buf.insert(hole_start as u64, &tiff[hole_start..hole_end]);
-    match buf.parse(&ParseLimits::default()) {
+    buf.insert(hole_start as u64, &tiff[hole_start..hole_end])
+        .unwrap();
+    match buf.parse() {
         Ok(Parse::Complete(idx)) => assert_eq!(idx, full),
         other => panic!("incremental parse diverged from parse_cog: {other:?}"),
     }
@@ -1958,12 +1960,12 @@ fn abbreviated_jpeg_tables_retained_bytes_match_metadata_budget_accounting() {
         parse_ifd_entries(&reader, 8, false, ParseLimits::default().max_ifd_entries)
             .expect("parse IFD entries");
     let limits = ParseLimits::default();
-    let mut exact_state = CogParseState::new(&limits);
+    let mut exact_state = CogParseState::new(limits);
     exact_state.total_meta_bytes = limits.max_metadata_bytes - expected_retained;
     parse_single_ifd(&reader, 8, &parsed_entries, &mut exact_state)
         .expect("exact retained-bytes budget should succeed");
 
-    let mut over_state = CogParseState::new(&limits);
+    let mut over_state = CogParseState::new(limits);
     over_state.total_meta_bytes = limits.max_metadata_bytes - expected_retained + 1;
     let err = parse_single_ifd(&reader, 8, &parsed_entries, &mut over_state)
         .expect_err("one byte over must cross the metadata budget");
@@ -2054,9 +2056,9 @@ fn header_buffer_spans_adjacent_and_overlapping_inserts() {
     for step in [1usize, 3, 7, 16] {
         let mut buf = HeaderBuffer::new();
         for (i, c) in tiff.chunks(step).enumerate() {
-            buf.insert((i * step) as u64, c);
+            buf.insert((i * step) as u64, c).unwrap();
         }
-        let Parse::Complete(got) = buf.parse(&ParseLimits::default()).unwrap() else {
+        let Parse::Complete(got) = buf.parse().unwrap() else {
             panic!("step {step}: incomplete");
         };
         assert_eq!(got, expected, "step {step}");
@@ -2066,12 +2068,9 @@ fn header_buffer_spans_adjacent_and_overlapping_inserts() {
         for (i, c) in tiff.chunks(step).enumerate().rev() {
             let o = i * step;
             let start = o.saturating_sub(2);
-            buf.insert(start as u64, &tiff[start..o + c.len()]);
+            buf.insert(start as u64, &tiff[start..o + c.len()]).unwrap();
         }
-        assert_eq!(
-            buf.parse(&ParseLimits::default()).unwrap(),
-            Parse::Complete(expected.clone())
-        );
+        assert_eq!(buf.parse().unwrap(), Parse::Complete(expected.clone()));
     }
 }
 
@@ -2106,8 +2105,8 @@ fn header_buffer_reports_ranges_for_out_of_line_dimensions_not_corrupt() {
     tiff.extend_from_slice(&16u32.to_le_bytes());
 
     let mut buf = HeaderBuffer::new();
-    buf.insert(0, &tiff[..tail as usize]);
-    match buf.parse(&ParseLimits::default()).unwrap() {
+    buf.insert(0, &tiff[..tail as usize]).unwrap();
+    match buf.parse().unwrap() {
         Parse::Incomplete(r) => {
             // A scalar read fetches only the first value.
             assert_eq!(
@@ -2117,8 +2116,8 @@ fn header_buffer_reports_ranges_for_out_of_line_dimensions_not_corrupt() {
         }
         other => panic!("expected Incomplete, got {other:?}"),
     }
-    buf.insert(u64::from(tail), &tiff[tail as usize..]);
-    let Parse::Complete(index) = buf.parse(&ParseLimits::default()).unwrap() else {
+    buf.insert(u64::from(tail), &tiff[tail as usize..]).unwrap();
+    let Parse::Complete(index) = buf.parse().unwrap() else {
         panic!("expected Complete");
     };
     assert_eq!(index.full_res().size(), (16, 16));
@@ -2127,15 +2126,28 @@ fn header_buffer_reports_ranges_for_out_of_line_dimensions_not_corrupt() {
 #[test]
 fn header_buffer_never_reports_truncated_and_honours_limits() {
     let tiff = sparse_tiff_for_wave_tests();
-    let mut buf = HeaderBuffer::new();
+    let buf = HeaderBuffer::new();
     assert_eq!(
-        buf.parse(&ParseLimits::default()).unwrap(),
+        buf.parse().unwrap(),
         Parse::Incomplete(vec![ByteRange::from_start_end(0, 8).unwrap()])
     );
-    buf.insert(0, &tiff);
-    let err = buf.parse(&ParseLimits::new(0, 1 << 20)).unwrap_err();
+    let mut buf = HeaderBuffer::with_limits(
+        None,
+        ParseLimits::default()
+            .with_max_ifds(0)
+            .with_max_metadata_bytes(1 << 20),
+    );
+    buf.insert(0, &tiff).unwrap();
+    let err = buf.parse().unwrap_err();
     assert!(is_limit(&err, "max_ifds"), "got {err:?}");
-    let err = buf.parse(&ParseLimits::new(16, 16)).unwrap_err();
+    let mut buf = HeaderBuffer::with_limits(
+        None,
+        ParseLimits::default()
+            .with_max_ifds(16)
+            .with_max_metadata_bytes(16),
+    );
+    buf.insert(0, &tiff).unwrap();
+    let err = buf.parse().unwrap_err();
     assert!(is_limit(&err, "max_metadata_bytes"), "got {err:?}");
     assert_eq!(level_offsets(&parse_cog(&tiff).unwrap()).len(), 1);
 }
@@ -2294,7 +2306,7 @@ fn duplicate_sub_ifds_tag_is_rejected() {
     buf.extend_from_slice(&0u32.to_le_bytes());
     for err in [
         parse_cog(&buf).unwrap_err(),
-        gtg::parse_grids(&buf, &ParseLimits::default()).unwrap_err(),
+        gtg::parse_grids(&buf, ParseLimits::default()).unwrap_err(),
     ] {
         assert!(is_corrupt(&err, "duplicate TIFF tag in IFD"), "got {err:?}");
     }
@@ -2317,15 +2329,15 @@ fn index_finalization_charges_per_band_bytes() {
     };
     let (entries, _) =
         parse_ifd_entries(&reader, 8, false, ParseLimits::default().max_ifd_entries).unwrap();
-    let need = 3 * core::mem::size_of::<OwnedBand>();
+    let need = 3 * core::mem::size_of::<Band>();
     let limits = ParseLimits::default();
 
-    let mut exact = CogParseState::new(&limits);
+    let mut exact = CogParseState::new(limits);
     parse_single_ifd(&reader, 8, &entries, &mut exact).unwrap();
     exact.total_meta_bytes = limits.max_metadata_bytes - need;
     exact.charge_index_finalization().expect("exact fit");
 
-    let mut over = CogParseState::new(&limits);
+    let mut over = CogParseState::new(limits);
     parse_single_ifd(&reader, 8, &entries, &mut over).unwrap();
     over.total_meta_bytes = limits.max_metadata_bytes - need + 1;
     let err = over.charge_index_finalization().unwrap_err();
@@ -2333,7 +2345,12 @@ fn index_finalization_charges_per_band_bytes() {
 }
 
 fn parse_with_budget(file: &[u8], budget: usize) -> Result<CogIndex, TiffError> {
-    parse_cog_with_limits(file, &ParseLimits::new(64, budget))
+    parse_cog_with_limits(
+        file,
+        ParseLimits::default()
+            .with_max_ifds(64)
+            .with_max_metadata_bytes(budget),
+    )
 }
 
 /// Smallest `max_metadata_bytes` under which `file` parses.
@@ -3060,7 +3077,7 @@ fn overlapping_ifds_hit_cumulative_entry_cap_quickly() {
     {
         limits.max_total_ifd_entries = ENTRIES as u64;
     }
-    let err = parse_cog_with_limits(&buf, &limits).unwrap_err();
+    let err = parse_cog_with_limits(&buf, limits).unwrap_err();
     assert!(is_limit(&err, "max_total_ifd_entries"), "got {err:?}");
     assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
@@ -3102,7 +3119,7 @@ fn owned_tables_preserve_planar_order_and_mask_without_copying() {
         } else {
             data(table.offsets()[i], u64::from(table.byte_counts()[i]))
         };
-        assert_eq!(loc, expected);
+        assert_eq!(loc.bytes, expected.byte_range());
         assert_eq!(ifd.tile(i as u32 % 2, 0, i as u16 / 2).unwrap(), expected);
     }
     let pointers = |t: &TileTable| (t.offsets().as_ptr(), t.byte_counts().as_ptr());
@@ -3120,7 +3137,12 @@ fn owned_tables_preserve_planar_order_and_mask_without_copying() {
         }
     );
     assert_eq!(mask.tile(0, 0).unwrap(), data(offset, 2));
-    assert!(mask.tiles().eq([data(offset, 2)]));
+    assert!(mask.tiles().eq([crate::Tile {
+        tx: 0,
+        ty: 0,
+        plane: 0,
+        bytes: data(offset, 2).byte_range()
+    }]));
     let parts = ifd.into_full_parts();
     let mask_parts = parts.mask.unwrap().into_full_parts();
     for (table, ptrs) in [
@@ -3144,7 +3166,7 @@ fn fill_order_defaults_to_and_accepts_msb_first() {
         }
         let index = parse_cog(&builder.build()).unwrap();
         assert_eq!(index.full_res().fill_order(), 1);
-        assert_eq!(index.into_full_res().into_full_parts().fill_order, 1);
+        assert_eq!(index.into_parts().full_res.into_full_parts().fill_order, 1);
     }
 }
 
@@ -3269,6 +3291,6 @@ fn colorinterp_overrides_are_visible_without_changing_rgb_extra_samples() {
         assert!(cog.band(2).unwrap().metadata().is_empty());
         let expected = [("COLORINTERP".to_owned(), value.to_owned())];
         assert_eq!(cog.band(3).unwrap().metadata(), expected);
-        assert_eq!(cog.into_bands()[3].metadata, expected);
+        assert_eq!(cog.into_parts().bands[3].metadata, expected);
     }
 }

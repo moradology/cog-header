@@ -5,7 +5,7 @@
 //! with `cargo test --all-features --test issue_backfill_oracle -- --ignored`.
 
 use cog_header::{
-    Compression, GeorefSource, OwnedBand, ParseLimits, SampleType, TiffError, parse_cog,
+    Band, Compression, GeorefSource, ParseLimits, SampleType, TiffError, parse_cog,
     parse_cog_with_limits, parse_grids,
 };
 
@@ -226,7 +226,7 @@ fn issue_38_lerc_parameters_propagates_limit_exceeded() {
 
     let mut limits = ParseLimits::default();
     limits.max_tag_array_bytes = 8;
-    let err = parse_cog_with_limits(&bytes, &limits)
+    let err = parse_cog_with_limits(&bytes, limits)
         .expect_err("LercParameters exceeding max_tag_array_bytes must return LimitExceeded");
     assert!(
         matches!(err, TiffError::LimitExceeded { .. }),
@@ -244,16 +244,16 @@ fn issue_39_ycbcr_subsampling_non_short_ignored_for_non_ycbcr_ifd() {
 
 #[test]
 fn issue_40_retained_gdal_nodata_charged_to_max_metadata_bytes() {
-    // 4 bands charge 4 * size_of::<OwnedBand>() to retained metadata, while decoded tags stay small.
+    // 4 bands charge 4 * size_of::<Band>() to retained metadata, while decoded tags stay small.
     // A 200-byte GDAL_NODATA fits in decoded-tag budget but must push retained metadata over limit.
     let nodata_str = format!("-9999.{}", "0".repeat(194));
     let ifd = IfdBuilder::base_tiled_4x4(4).ascii(42113, &nodata_str);
     let bytes = build_tiff(&[ifd], &[None], &[]);
 
-    let base_retained = 4 * core::mem::size_of::<OwnedBand>();
+    let base_retained = 4 * core::mem::size_of::<Band>();
     let mut limits = ParseLimits::default();
     limits.max_metadata_bytes = base_retained + 64;
-    let err = parse_cog_with_limits(&bytes, &limits)
+    let err = parse_cog_with_limits(&bytes, limits)
         .expect_err("retained GDAL_NODATA string must count toward max_metadata_bytes");
     assert!(
         matches!(err, TiffError::LimitExceeded { .. }),
@@ -300,7 +300,7 @@ fn issue_43_parse_grids_follows_next_ifd_chains_inside_subifds() {
     let sub_b = IfdBuilder::base_tiled_4x4(1);
     // root -> SubIFDs[sub_a], and sub_a.next_ifd -> sub_b.
     let bytes = build_tiff(&[root, sub_a, sub_b], &[None, Some(2), None], &[(0, 1)]);
-    let grids = parse_grids(&bytes, &ParseLimits::default()).expect("parse_grids should succeed");
+    let grids = parse_grids(&bytes, ParseLimits::default()).expect("parse_grids should succeed");
     assert_eq!(
         grids.len(),
         3,
