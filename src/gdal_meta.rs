@@ -4,7 +4,7 @@
 //! Parses `<Item>` elements via a bounded XML 1.0 event tokenizer (handling comments, CDATA
 //! sections, processing instructions, quoted attribute values, and XML entities in both
 //! attributes and text) into a typed intermediate representation (`GdalMetadataItem`) before
-//! dispatching band roles (`scale`, `offset`, `description`), ordinary default-domain band
+//! dispatching band roles (`scale`, `offset`, `description`, `colorinterp`), ordinary default-domain band
 //! metadata, and dataset-scoped `domain="RPC"` / `RPC_PIXEL_IS_AREA` items.
 
 use crate::error::TiffError;
@@ -546,7 +546,7 @@ pub(crate) fn extract_gdal_rpc_items(xml: &str) -> (Vec<(String, String)>, bool)
 /// `budget` (`max_metadata_bytes`).
 ///
 /// Matches GDAL 3.12 (`GTiffDataset::ReadMetadata`) dispatch order:
-/// 1. Recognized band roles (`scale`, `offset`, `description`) with a valid `sample` index are
+/// 1. Recognized band roles (`scale`, `offset`, `description`, `colorinterp`) with a valid `sample` index are
 ///    applied regardless of `domain`.
 /// 2. Any other non-empty `role` (e.g. `role="unit"`, `role="unittype"`) is ignored rather than
 ///    leaked into `Band::metadata()`.
@@ -590,27 +590,27 @@ pub(crate) fn parse_gdal_metadata(
             continue;
         }
 
-        // 2. Any other non-empty role (e.g. `role="unit"`) must not leak into ordinary metadata.
-        if !item.role.is_empty() {
+        // Use the key consumed by readers of both Band and OwnedBand. The role
+        // determines its meaning even for a custom item name or domain.
+        let name = if item.role.eq_ignore_ascii_case("colorinterp") {
+            Cow::Borrowed("COLORINTERP")
+        } else if item.role.is_empty() && item.domain.is_empty() {
+            item.name
+        } else {
             continue;
-        }
-
-        // 3. Ordinary metadata is filtered to the default domain and valid band scope.
-        if !item.domain.is_empty() {
-            continue;
-        }
+        };
 
         if let SampleScope::Band(idx) = item.sample
             && idx < bands.len()
         {
             charge(
                 budget,
-                core::mem::size_of::<(String, String)>() + item.name.len() + item.text.len(),
+                core::mem::size_of::<(String, String)>() + name.len() + item.text.len(),
                 max_limit,
             )?;
             bands[idx]
                 .metadata
-                .push((item.name.into_owned(), item.text.into_owned()));
+                .push((name.into_owned(), item.text.into_owned()));
         }
     }
     Ok(())

@@ -328,3 +328,27 @@ fn metadata_depth_is_bounded_before_dispatch() {
     );
     assert_eq!(GdalMetadataItems::new(&xml).next(), None);
 }
+
+#[test]
+fn colorinterp_requires_band_scope_and_charges_canonical_metadata() {
+    let xml = r#"<GDALMetadata>
+        <Item name="X" role="colorinterp">Red</Item>
+        <Item name="X" sample="bad" role="colorinterp">Green</Item>
+        <Item name="X" sample="1" role="colorinterp">Blue</Item>
+        <Item name="X" sample="0" role="unit">m</Item>
+        <Item name="X" sample="0" domain="custom" role="COLORINTERP">Alpha</Item>
+    </GDALMetadata>"#;
+    let cost = core::mem::size_of::<(String, String)>() + "COLORINTERP".len() + "Alpha".len();
+    let mut bands = [OwnedBand::default()];
+    let mut remaining = cost - 1;
+    assert!(
+        matches!(parse_gdal_metadata(xml, &mut bands, &mut remaining, cost - 1),
+        Err(TiffError::LimitExceeded { limit: "max_metadata_bytes", actual, max })
+        if actual == cost as u64 && max == (cost - 1) as u64)
+    );
+    assert!(bands[0].metadata.is_empty());
+    remaining = cost;
+    parse_gdal_metadata(xml, &mut bands, &mut remaining, cost).unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(bands[0].metadata, [("COLORINTERP".into(), "Alpha".into())]);
+}

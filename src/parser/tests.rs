@@ -3253,3 +3253,22 @@ fn tiles_keep_padding_and_whole_image_strips_can_exceed_tile_limit() {
         );
     }
 }
+
+#[test]
+fn colorinterp_overrides_are_visible_without_changing_rgb_extra_samples() {
+    for (extra, value) in [(2, "Undefined"), (0, "Alpha")] {
+        let buf = crate::fixture::RawTiffBuilder::new(4, 4)
+            .bands(4)
+            .photometric(2)
+            .extra_samples(extra)
+            .gdal_metadata(format!(r#"<GDALMetadata><Item name="COLORINTERP" sample="3" role="colorinterp">{value}</Item></GDALMetadata>"#))
+            .pixels_bytes(vec![0; 64])
+            .build();
+        let cog = parse_cog(&buf).unwrap();
+        assert_eq!(cog.full_res().layout().extra_samples(), &[extra]);
+        assert!(cog.band(2).unwrap().metadata().is_empty());
+        let expected = [("COLORINTERP".to_owned(), value.to_owned())];
+        assert_eq!(cog.band(3).unwrap().metadata(), expected);
+        assert_eq!(cog.into_bands()[3].metadata, expected);
+    }
+}
