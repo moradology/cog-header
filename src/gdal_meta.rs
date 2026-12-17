@@ -8,7 +8,7 @@
 //! default-domain band metadata, and dataset-scoped `domain="RPC"` / `RPC_PIXEL_IS_AREA` items.
 
 use crate::error::TiffError;
-use crate::index::OwnedBand;
+use crate::index::Band;
 #[allow(unused_imports)]
 use crate::prelude::*;
 
@@ -553,7 +553,7 @@ pub(crate) fn extract_gdal_rpc_items(xml: &str) -> (Vec<(String, String)>, bool)
 ///    Ignore all other items.
 pub(crate) fn parse_gdal_metadata(
     xml: &str,
-    bands: &mut [OwnedBand],
+    bands: &mut [Band],
     budget: &mut usize,
     max_limit: usize,
 ) -> Result<(), TiffError> {

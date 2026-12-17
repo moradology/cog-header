@@ -13,7 +13,7 @@
 //! parser cannot know the physical file size, so that is not a failure.
 #![no_main]
 
-use cog_header::{ByteRange, HeaderBuffer, Parse, ParseLimits, TiffError, parse_cog};
+use cog_header::{ByteRange, HeaderBuffer, Parse, TiffError, parse_cog};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_ROUNDS: usize = 4096;
@@ -69,7 +69,7 @@ impl<'a> Fetcher<'a> {
     fn fetch(&mut self, start: u64, end: u64) -> bool {
         let len = self.file.len() as u64;
         let (s, e) = (start.min(len) as usize, end.min(len) as usize);
-        self.buf.insert(start, &self.file[s..e]);
+        self.buf.insert(start, &self.file[s..e]).unwrap();
         self.resident[s..e].fill(true);
         end > len
     }
@@ -109,7 +109,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     for _ in 0..MAX_ROUNDS {
-        let ranges = match fetcher.buf.parse(&ParseLimits::default()) {
+        let ranges = match fetcher.buf.parse() {
             Ok(Parse::Complete(sparse)) => {
                 let full =
                     parse_cog(file).expect("incremental parse completed but parse_cog failed");

@@ -12,7 +12,7 @@
 //! | Parse incrementally from Range GETs | [`HeaderBuffer`], [`Parse`] |
 //! | Parse every grid of a PROJ GTG file | [`parse_grids`], [`Grid`] |
 //! | Resource limits | [`ParseLimits`] |
-//! | Levels, tiles and their bytes | [`CogIndex::levels`], [`Ifd::tile`], [`Ifd::tiles`], [`TileLocation`] |
+//! | Levels, tiles and their bytes | [`CogIndex::levels`], [`Ifd::tile`], [`Ifd::tiles`], [`Tile`], [`TileLocation`] |
 //! | Pixel ↔ CRS | [`Ifd::transform`], [`PixelTransform`], [`GeorefSource`] |
 //! | CRS / EPSG | [`CogIndex::epsg`], [`GeoKeys`] |
 //! | Nodata, scale/offset, band metadata | [`CogIndex::nodata`], [`CogIndex::band`] |
@@ -115,13 +115,11 @@ pub use error::{ErrorKind, TiffError, Unsupported};
 pub use geo::{
     Affine2D, GcpFit, GcpPoly, GeoKeys, PixelTransform, PolyOrder, Rpc, RpcCoeffs, fit_gcps,
 };
-pub use index::{
-    Band, CogIndex, CogIndexParts, GeorefSource, Nodata, NodataValue, OwnedBand, RpcState,
-};
+pub use index::{Band, CogIndex, CogIndexParts, GeorefSource, Nodata, NodataValue, RpcState};
 pub use parser::gtg::{Grid, parse_grids};
-pub use parser::{parse_cog, parse_cog_with_limits, parse_gdal_nodata};
+pub use parser::{parse_cog, parse_cog_with_limits};
 pub use types::{
     BlockLayout, ByteOrder, ByteRange, Chunking, Compression, Ifd, IfdParts, MaskBlockLayout,
-    MaskIfd, MaskIfdParts, Photometric, PlanarConfig, Predictor, SampleType, TiffVariant,
+    MaskIfd, MaskIfdParts, Photometric, PlanarConfig, Predictor, SampleType, TiffVariant, Tile,
     TileLocation, TileTable, TileTableSummary, YCbCrParams,
 };

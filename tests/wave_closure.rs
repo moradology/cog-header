@@ -90,9 +90,9 @@ fn hostile_chain_stops_at_max_rounds_blocking() {
     let file = chained_tiff(250, 1024);
     let mut waves = 0usize;
     let mut buf = HeaderBuffer::new();
-    buf.insert(0, &file[..8]);
+    buf.insert(0, &file[..8]).unwrap();
     let err = buf
-        .parse_blocking(&ParseLimits::default(), |rs| {
+        .parse_blocking(|rs| {
             waves += 1;
             Ok::<_, TiffError>(serve(&file, &rs))
         })
@@ -108,12 +108,10 @@ fn hostile_chain_stops_at_max_rounds_blocking() {
     ));
     assert_eq!(waves, 64);
     // Raising the cap lets the same file through.
-    let mut limits = ParseLimits::default();
-    limits.max_rounds = 1000;
-    let mut buf = HeaderBuffer::new();
-    buf.insert(0, &file[..8]);
+    let mut buf = HeaderBuffer::with_limits(None, ParseLimits::default().with_max_rounds(1000));
+    buf.insert(0, &file[..8]).unwrap();
     let idx = buf
-        .parse_blocking(&limits, |rs| Ok::<_, TiffError>(serve(&file, &rs)))
+        .parse_blocking(|rs| Ok::<_, TiffError>(serve(&file, &rs)))
         .unwrap();
     assert!(idx.levels().count() >= 1);
 }
@@ -130,10 +128,8 @@ fn async_open_with_is_send_and_enforces_rounds() {
     // parse_with too
     let f = file.clone();
     let mut buf = HeaderBuffer::new();
-    let lim = ParseLimits::default();
-    let fut = buf.parse_with(&lim, async |rs: Vec<Range<u64>>| {
-        Ok::<_, TiffError>(serve(&f, &rs))
-    });
+
+    let fut = buf.parse_with(async |rs: Vec<Range<u64>>| Ok::<_, TiffError>(serve(&f, &rs)));
     assert_send(fut);
 
     let f = file.clone();

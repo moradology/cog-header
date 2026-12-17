@@ -8,7 +8,7 @@ use core::future::Future;
 use core::iter::FusedIterator;
 use core::ops::Range;
 
-use crate::buffer::{HeaderBuffer, ParseLimits};
+use crate::buffer::HeaderBuffer;
 
 use crate::error::TiffError;
 use crate::geo::{GeoKeys, PixelTransform, Rpc};
@@ -74,7 +74,7 @@ pub enum NodataValue {
     Int(i64),
     /// An integer above `i64::MAX` (exact).
     UInt(u64),
-    /// Other numeric prefixes accepted by [`crate::parse_gdal_nodata`], including `nan` and `inf`.
+    /// Other numeric prefixes accepted by GDAL, including `nan` and `inf`.
     Float(f64),
 }
 
@@ -166,11 +166,10 @@ impl Nodata {
     }
 }
 
-/// Owned per-band `GDAL_METADATA` record (returned by [`CogIndex::into_bands`] and
-/// [`CogIndex::into_parts`]).
+/// Per-band `GDAL_METADATA` record. Borrow it via [`CogIndex::band`] or take ownership via [`CogIndex::into_parts`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
-pub struct OwnedBand {
+pub struct Band {
     /// GDAL band scale (default `1.0`). Zero is valid and yields a constant offset.
     /// Only the `scale` role sets this value. A plain `SCALE` band tag is metadata.
     pub scale: f64,
@@ -187,7 +186,7 @@ pub struct OwnedBand {
     pub metadata: Vec<(String, String)>,
 }
 
-impl Default for OwnedBand {
+impl Default for Band {
     fn default() -> Self {
         Self {
             scale: 1.0,
@@ -198,32 +197,26 @@ impl Default for OwnedBand {
     }
 }
 
-/// One band's `GDAL_METADATA`: scale, offset, description, and `sample="N"` items.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Band<'a> {
-    info: &'a OwnedBand,
-}
-
-impl<'a> Band<'a> {
+impl Band {
     /// GDAL band scale (default `1.0`). Zero is valid and yields a constant offset.
     /// Only the `scale` role sets this value. A plain `SCALE` band tag is metadata.
     #[inline]
-    pub fn scale(self) -> f64 {
-        self.info.scale
+    pub fn scale(&self) -> f64 {
+        self.scale
     }
 
     /// GDAL band offset (default `0.0`). The `offset` role sets this value.
     /// Compute physical samples as `raw * scale + offset`.
     #[inline]
-    pub fn offset(self) -> f64 {
-        self.info.offset
+    pub fn offset(&self) -> f64 {
+        self.offset
     }
 
     /// GDAL band description (empty when absent). Only the `description` role sets this value.
     /// A plain `DESCRIPTION` band tag is metadata.
     #[inline]
-    pub fn description(self) -> &'a str {
-        &self.info.description
+    pub fn description(&self) -> &str {
+        &self.description
     }
 
     /// Other `(name, value)` items for this band, in file order.
@@ -231,8 +224,8 @@ impl<'a> Band<'a> {
     /// Consumers should treat `COLORINTERP` (including `Undefined`) as overriding the color
     /// interpretation inferred from photometric and extra-sample tags.
     #[inline]
-    pub fn metadata(self) -> &'a [(String, String)] {
-        &self.info.metadata
+    pub fn metadata(&self) -> &[(String, String)] {
+        &self.metadata
     }
 }
 
@@ -258,7 +251,7 @@ pub struct CogIndexParts {
     /// `GDAL_NODATA` of the full-resolution image, if present.
     pub nodata: Option<Nodata>,
     /// One entry per band of `full_res`.
-    pub bands: Box<[OwnedBand]>,
+    pub bands: Box<[Band]>,
     /// RGBA palette lookup table, if present or synthesized.
     pub color_map: Option<Box<[[u8; 4]]>>,
     /// Raw `ModelTiepointTag` (tag 33922) values as flat 6-tuples `(I, J, K, X, Y, Z)`.
@@ -279,7 +272,7 @@ pub struct CogIndex {
     pub(crate) geo_keys: GeoKeys,
     pub(crate) nodata: Option<Nodata>,
     /// One entry per band of `full_res`.
-    pub(crate) bands: Box<[OwnedBand]>,
+    pub(crate) bands: Box<[Band]>,
     pub(crate) color_map: Option<Box<[[u8; 4]]>>,
     pub(crate) tiepoints: Box<[f64]>,
 }
@@ -292,7 +285,7 @@ impl CogIndex {
     /// IFD requests may extend past EOF. Return the available bytes in that case,
     /// or use [`HeaderBuffer::with_file_len`] to bound requests before fetching.
     ///
-    /// Bounded by the default [`ParseLimits`], including [`ParseLimits::max_rounds`] (64); use
+    /// Bounded by the default [`crate::ParseLimits`], including [`crate::ParseLimits::max_rounds`] (64); use
     /// [`HeaderBuffer::parse_with`] to customize limits.
     ///
     /// The returned future borrows `prefix`, so pass a reference that outlives the `.await`
@@ -323,12 +316,12 @@ impl CogIndex {
         E: From<TiffError>,
     {
         let mut buf = HeaderBuffer::new();
-        buf.insert(0, prefix);
-        buf.parse_with(&ParseLimits::default(), fetch).await
+        buf.insert(0, prefix)?;
+        buf.parse_with(fetch).await
     }
 
     /// Blocking twin of [`Self::open_with`], for synchronous readers. Uses the default
-    /// [`ParseLimits`] (including [`ParseLimits::max_rounds`]).
+    /// [`crate::ParseLimits`] (including [`crate::ParseLimits::max_rounds`]).
     ///
     /// ```no_run
     /// use cog_header::{CogIndex, TiffError};
@@ -349,8 +342,8 @@ impl CogIndex {
         E: From<TiffError>,
     {
         let mut buf = HeaderBuffer::new();
-        buf.insert(0, prefix);
-        buf.parse_blocking(&ParseLimits::default(), fetch)
+        buf.insert(0, prefix)?;
+        buf.parse_blocking(fetch)
     }
 
     /// File byte order.
@@ -437,14 +430,14 @@ impl CogIndex {
 
     /// Metadata of 0-based `band`, `None` past the last band.
     #[inline]
-    pub fn band(&self, band: u16) -> Option<Band<'_>> {
-        self.bands.get(usize::from(band)).map(|info| Band { info })
+    pub fn band(&self, band: u16) -> Option<&Band> {
+        self.bands.get(usize::from(band))
     }
 
     /// Metadata of every band, in order.
     #[inline]
-    pub fn bands(&self) -> impl ExactSizeIterator<Item = Band<'_>> + '_ {
-        self.bands.iter().map(|info| Band { info })
+    pub fn bands(&self) -> impl ExactSizeIterator<Item = &Band> + '_ {
+        self.bands.iter()
     }
 
     /// Palette as RGBA `[r, g, b, 255]` entries: the `ColorMap` tag (320), or a synthesized
@@ -465,20 +458,6 @@ impl CogIndex {
         &self.tiepoints
     }
 
-    /// Consume the index, returning its full-resolution [`Ifd`].
-    #[inline]
-    #[must_use]
-    pub fn into_full_res(self) -> Ifd {
-        self.full_res
-    }
-
-    /// Consume the index, returning its overview [`Ifd`]s (finest first).
-    #[inline]
-    #[must_use]
-    pub fn into_overviews(self) -> Box<[Ifd]> {
-        self.overviews
-    }
-
     /// Consume the index, returning every level (`full_res` followed by `overviews`).
     #[inline]
     #[must_use]
@@ -487,48 +466,6 @@ impl CogIndex {
         levels.push(self.full_res);
         levels.extend(self.overviews);
         levels
-    }
-
-    /// Consume the index, returning its [`RpcState`].
-    #[inline]
-    #[must_use]
-    pub fn into_rpc(self) -> RpcState {
-        self.rpc
-    }
-
-    /// Consume the index, returning its [`GeoKeys`].
-    #[inline]
-    #[must_use]
-    pub fn into_geo_keys(self) -> GeoKeys {
-        self.geo_keys
-    }
-
-    /// Consume the index, returning its [`Nodata`] value, if any.
-    #[inline]
-    #[must_use]
-    pub fn into_nodata(self) -> Option<Nodata> {
-        self.nodata
-    }
-
-    /// Consume the index, returning its owned RGBA color map, if any.
-    #[inline]
-    #[must_use]
-    pub fn into_color_map(self) -> Option<Box<[[u8; 4]]>> {
-        self.color_map
-    }
-
-    /// Consume the index, returning its raw `ModelTiepointTag` (tag 33922) values.
-    #[inline]
-    #[must_use]
-    pub fn into_tiepoints(self) -> Box<[f64]> {
-        self.tiepoints
-    }
-
-    /// Consume the index, returning its owned per-band metadata records.
-    #[inline]
-    #[must_use]
-    pub fn into_bands(self) -> Box<[OwnedBand]> {
-        self.bands
     }
 
     /// Dismantle the index into all of its owned fields without cloning.

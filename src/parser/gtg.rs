@@ -120,7 +120,7 @@ impl From<Grid> for CogIndex {
 /// bytes.extend_from_slice(&0u32.to_le_bytes());
 /// bytes.resize(114, 0);
 ///
-/// let grids = parse_grids(&bytes, &ParseLimits::default())?;
+/// let grids = parse_grids(&bytes, ParseLimits::default())?;
 /// assert_eq!(grids.len(), 1);
 /// assert_eq!(grids[0].parent(), None);
 /// assert_eq!(grids[0].index().full_res().size(), (2, 2));
@@ -132,7 +132,7 @@ impl From<Grid> for CogIndex {
 /// [`TiffError::Truncated`] when `bytes` stops short of the metadata (retry with a longer
 /// prefix); [`TiffError::LimitExceeded`] past `limits`; [`TiffError::Corrupt`] for a cyclic IFD
 /// graph or a file without grids.
-pub fn parse_grids(bytes: &[u8], limits: &ParseLimits) -> Result<Vec<Grid>, TiffError> {
+pub fn parse_grids(bytes: &[u8], limits: ParseLimits) -> Result<Vec<Grid>, TiffError> {
     let header = parse_tiff_header(Backing::Contiguous(bytes)).map_err(Fault::into_error)?;
     let is_bigtiff = header.is_bigtiff();
     let variant = header.variant;

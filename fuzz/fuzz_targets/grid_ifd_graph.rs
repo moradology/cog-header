@@ -58,11 +58,10 @@ fuzz_target!(|data: &[u8]| {
     let Some(input) = Input::parse(data) else {
         return;
     };
-    let limits = ParseLimits::new(
-        1 + usize::from(input.max_ifds % 64),
-        usize::from(input.budget) * 64,
-    );
-    if let Ok(grids) = parse_grids(input.file, &limits) {
+    let limits = ParseLimits::default()
+        .with_max_ifds(1 + usize::from(input.max_ifds % 64))
+        .with_max_metadata_bytes(usize::from(input.budget) * 64);
+    if let Ok(grids) = parse_grids(input.file, limits) {
         assert!(
             grids.len() <= limits.max_ifds,
             "{} grids exceed limit {}",
@@ -96,5 +95,5 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     // Default limits must also terminate without panicking.
-    let _ = parse_grids(input.file, &ParseLimits::default());
+    let _ = parse_grids(input.file, ParseLimits::default());
 });

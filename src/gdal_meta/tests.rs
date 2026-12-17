@@ -2,8 +2,8 @@ use super::*;
 #[allow(unused_imports)]
 use crate::prelude::*;
 
-fn parse_bands(xml: &str, n_bands: usize) -> Vec<OwnedBand> {
-    let mut bands = vec![OwnedBand::default(); n_bands];
+fn parse_bands(xml: &str, n_bands: usize) -> Vec<Band> {
+    let mut bands = vec![Band::default(); n_bands];
     let mut budget = usize::MAX;
     parse_gdal_metadata(xml, &mut bands, &mut budget, usize::MAX).unwrap();
     bands
@@ -339,7 +339,7 @@ fn colorinterp_requires_band_scope_and_charges_canonical_metadata() {
         <Item name="X" sample="0" domain="custom" role="COLORINTERP">Alpha</Item>
     </GDALMetadata>"#;
     let cost = core::mem::size_of::<(String, String)>() + "COLORINTERP".len() + "Alpha".len();
-    let mut bands = [OwnedBand::default()];
+    let mut bands = [Band::default()];
     let mut remaining = cost - 1;
     assert!(
         matches!(parse_gdal_metadata(xml, &mut bands, &mut remaining, cost - 1),
@@ -364,7 +364,7 @@ fn last_colorinterp_role_wins_per_band() {
         <Item name="X" sample="2" role="colorinterp">Green</Item>
         <Item name="COLORINTERP" sample="3">Blue</Item>
     </GDALMetadata>"#;
-    let mut bands = [(); 4].map(|_| OwnedBand::default());
+    let mut bands = [(); 4].map(|_| Band::default());
     let mut remaining = 4096;
     parse_gdal_metadata(xml, &mut bands, &mut remaining, 4096).unwrap();
     for (band, value) in bands.iter().zip(["Undefined", "Red", "Green", "Blue"]) {
