@@ -3148,7 +3148,7 @@ fn oversized_blocks_are_bounded_by_unpacked_bytes() {
 }
 
 #[test]
-fn tiles_keep_padding_but_strips_clamp_before_size_check() {
+fn tiles_keep_padding_and_whole_image_strips_can_exceed_tile_limit() {
     use crate::fixture::RawTiffBuilder;
 
     for (w, h) in [
@@ -3174,16 +3174,14 @@ fn tiles_keep_padding_but_strips_clamp_before_size_check() {
             .pixels_u8(&[0])
             .build()
     };
-    assert_eq!(
-        parse_cog(&strip(64))
-            .unwrap()
-            .full_res()
-            .layout()
-            .block_size(),
-        (64, 64)
-    );
-    assert!(is_limit(
-        &parse_cog(&strip(65_536)).unwrap_err(),
-        "max_block_bytes"
-    ));
+    for size in [64, 65_536] {
+        assert_eq!(
+            parse_cog(&strip(size))
+                .unwrap()
+                .full_res()
+                .layout()
+                .block_size(),
+            (size, size)
+        );
+    }
 }

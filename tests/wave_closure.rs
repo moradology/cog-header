@@ -4,7 +4,7 @@ use std::ops::Range;
 
 fn assert_send<F: std::future::Future + Send>(_: F) {}
 
-/// Classic LE TIFF with `n` chained single-strip IFDs (first = full-res, rest = reduced overviews).
+/// Classic LE TIFF with `n` chained 1x1 strip IFDs (first = full-res, rest = reduced overviews).
 fn chained_tiff(n: usize, stride: usize) -> Vec<u8> {
     const ENTRIES: u16 = 10;
     let ifd_len = stride.max(2 + ENTRIES as usize * 12 + 4);
@@ -20,8 +20,7 @@ fn chained_tiff(n: usize, stride: usize) -> Vec<u8> {
             b.extend(v.to_le_bytes());
             b
         };
-        // Keep each strip at most 1 GiB so long chains exercise the round limit.
-        let dim = 1u32 << (n - 1 - i).min(15);
+        let dim = 1u32 << (n - 1 - i).min(20);
         let sub = if i == 0 { 0 } else { 1 };
         let data_off = (8 + n * ifd_len) as u32;
         for ent in [

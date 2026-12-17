@@ -22,7 +22,9 @@ const MAX_SAMPLES_PER_PIXEL: u16 = 1024;
 
 // GDAL 3.12.2 rejects tile dimensions above INT_MAX. Apply that ceiling to
 // unpacked bytes so both dimensions and the full decoder buffer fit in i32.
-const MAX_BLOCK_BYTES: u64 = i32::MAX as u64;
+// For chunky tiles, multiplying by SamplesPerPixel deliberately makes this
+// tighter than GDAL's per-band bound.
+const MAX_TILE_BLOCK_BYTES: u64 = i32::MAX as u64;
 
 #[inline(always)]
 fn type_size(ty: u16) -> Option<u64> {
@@ -1488,12 +1490,17 @@ fn resolve_ifd_block_table(
             return Ok(None);
         };
 
-    // Tiles include padding beyond the image. Strips use the clamped height above.
-    // Two u32 dimensions fit in u64, but the unpacked byte count may overflow.
-    let pixels = u64::from(block_width) * u64::from(block_height);
-    let bytes = pixels.saturating_mul(bytes_per_pixel);
-    if bytes > MAX_BLOCK_BYTES {
-        return Err(TiffError::limit("max_block_bytes", bytes, MAX_BLOCK_BYTES));
+    // Tiles can extend beyond the image. Whole-image strips may exceed 2 GiB.
+    if matches!(chunking, Chunking::Tiles) {
+        let pixels = u64::from(block_width) * u64::from(block_height);
+        let bytes = pixels.saturating_mul(bytes_per_pixel);
+        if bytes > MAX_TILE_BLOCK_BYTES {
+            return Err(TiffError::limit(
+                "max_block_bytes",
+                bytes,
+                MAX_TILE_BLOCK_BYTES,
+            ));
+        }
     }
 
     let tiles_across = raw.width.div_ceil(block_width);
