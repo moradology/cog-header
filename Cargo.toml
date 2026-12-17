@@ -1,6 +1,6 @@
 [package]
 name = "cog-header"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -19,8 +19,8 @@ default = ["std"]
 std = ["thiserror/std", "pure-proj-sensor/std"]
 
 [dependencies]
-pure-proj-core = { version = "0.1", default-features = false }
-pure-proj-sensor = { version = "0.1", default-features = false }
+pure-proj-core = { version = "0.2", default-features = false }
+pure-proj-sensor = { version = "0.2", default-features = false }
 thiserror = { version = "2", default-features = false }
 libm = "0.2"
 
