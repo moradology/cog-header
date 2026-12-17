@@ -64,6 +64,8 @@
 //!
 //! # Cargo features
 //!
+//! - `test-util`: synthetic GeoTIFF fixtures for downstream tests.
+//!
 //! - `std` (default): implements `std::error::Error` for [`TiffError`] (via `thiserror/std`)
 //!   and uses `std` float intrinsics. Without it the crate is `no_std + alloc`
 //!   (`core::error::Error` is still implemented) and float math comes from `libm`.
@@ -103,6 +105,8 @@ mod math;
 mod parser;
 mod rpc;
 pub mod tags;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_util;
 mod types;
 
 /// Compiles the README examples as doctests.
