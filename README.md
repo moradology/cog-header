@@ -29,7 +29,7 @@ Or add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-cog-header = "0.4"
+cog-header = "0.5"
 ```
 
 ## Test fixtures
