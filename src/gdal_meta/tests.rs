@@ -251,3 +251,80 @@ fn hyperspectral_band_descriptions_are_not_truncated() {
         assert_eq!(b.metadata, vec![("wl".to_string(), (400 + i).to_string())]);
     }
 }
+
+const SCALE: &str = r#"<Item name="SCALE" sample="0" role="scale">4</Item>"#;
+
+#[test]
+fn only_direct_metadata_children_set_calibration() {
+    for xml in [
+        format!("<Foo>{SCALE}</Foo>"),
+        format!("<GDALMetadata><Group>{SCALE}</Group></GDALMetadata>"),
+        format!("<GDALMetadata>{SCALE}"),
+    ] {
+        assert_eq!(parse_bands(&xml, 1)[0].scale, 1.0, "{xml}");
+    }
+    let xml = r#"<GDALMetadata><item name="SCALE" sample="0" role="scale">4</item></GDALMetadata>"#;
+    assert_eq!(parse_bands(xml, 1)[0].scale, 4.0);
+}
+
+#[test]
+fn metadata_names_ignore_ascii_case_and_skip_nested_and_empty_items() {
+    let xml = format!(
+        r#" <?xml version="1.0"?> <!-- before -->
+        <gdalmetadata>
+          <Group>{SCALE}</Group>
+          <Item name="empty" sample="0"/>
+          <iTeM NAME="OFFSET" SaMpLe="0" ROLE="offset">-2</item>
+          <ITEM Name="LINE_OFF" DOMAIN="RPC">5</ITEM>
+        </GdalMetadata><!-- after --> "#
+    );
+    let bands = parse_bands(&xml, 1);
+    assert_eq!(bands[0].scale, 1.0);
+    assert_eq!(bands[0].offset, -2.0);
+    assert!(bands[0].metadata.is_empty());
+    assert_eq!(
+        extract_gdal_rpc_items(&xml),
+        (vec![("LINE_OFF".into(), "5".into())], false)
+    );
+}
+
+#[test]
+fn rpc_requires_direct_metadata_children() {
+    let rpc =
+        r#"<Item name="LINE_OFF" domain="RPC">5</Item><Item name="RPC_PIXEL_IS_AREA">YES</Item>"#;
+    for xml in [
+        format!("<Foo>{rpc}</Foo>"),
+        format!("<GDALMetadata><Group>{rpc}</Group></GDALMetadata>"),
+        format!("<GDALMetadata>{rpc}"),
+    ] {
+        assert_eq!(extract_gdal_rpc_items(&xml), (vec![], false));
+    }
+}
+
+#[test]
+fn malformed_document_never_yields_even_a_valid_prefix() {
+    for tail in [
+        "",
+        "</Foo>",
+        "<Item>4</GDALMetadata>",
+        "<Item>4</Foo></GDALMetadata>",
+        "<A><B></A></B></GDALMetadata>",
+        "</GDALMetadata><Foo/>",
+        "</GDALMetadata><!--",
+        "</GDALMetadata>junk",
+        "<Group broken></Group></GDALMetadata>",
+    ] {
+        let xml = format!("<GDALMetadata>{SCALE}{tail}");
+        assert_eq!(GdalMetadataItems::new(&xml).next(), None, "{tail}");
+    }
+}
+
+#[test]
+fn metadata_depth_is_bounded_before_dispatch() {
+    let xml = format!(
+        "<GDALMetadata>{SCALE}{}{}</GDALMetadata>",
+        "<A>".repeat(100_000),
+        "</A>".repeat(100_000)
+    );
+    assert_eq!(GdalMetadataItems::new(&xml).next(), None);
+}
