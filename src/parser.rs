@@ -1881,6 +1881,18 @@ fn finalize_single_ifd(
         state.rpc = resolve_rpc(&raw, state.gdal_metadata_xml.as_deref());
     }
 
+    // GDAL expands single-band MinIsBlack bits to black and white on display.
+    if is_full_res
+        && raw.photometric == 1
+        && sample_type == SampleType::Uint1
+        && raw.samples_per_pixel == 1
+        && state.color_map.is_none()
+    {
+        let palette = [[0u8, 0, 0, 255], [255; 4]];
+        state.charge_meta_bytes(core::mem::size_of_val(&palette))?;
+        state.color_map = Some(palette.to_vec());
+    }
+
     // GDAL exposes <=8-bit unsigned integer TIFFs with Photometric=MinIsWhite and no
     // ColorMap (including grayscale + ExtraSamples such as alpha) as an inverted grayscale
     // palette on band 1 (0 = white, max = black). Limiting this to <=8 bits keeps the

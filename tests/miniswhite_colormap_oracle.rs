@@ -180,6 +180,10 @@ fn expected_color_map(spec: &MinimalTiffSpec) -> Option<Vec<[u8; 4]>> {
                 .collect(),
         );
     }
+    // GDAL 3.12.2 reports this palette for both planar configurations.
+    if spec.photometric == 1 && spec.bps == 1 && spec.sample_format == 1 && spec.spp == 1 {
+        return Some(vec![[0, 0, 0, 255], [255, 255, 255, 255]]);
+    }
     if spec.photometric == 0 && spec.sample_format == 1 {
         let max_v = match spec.bps {
             1 => Some(1usize),

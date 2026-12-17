@@ -442,7 +442,8 @@ impl CogIndex {
     }
 
     /// Palette as RGBA `[r, g, b, 255]` entries: the `ColorMap` tag (320), or a synthesized
-    /// inverted grayscale ramp for ≤8-bit unsigned `MinIsWhite` images.
+    /// grayscale ramp for ≤8-bit unsigned `MinIsWhite` (inverted) or single-band
+    /// 1-bit `MinIsBlack` (black then white).
     #[inline]
     pub fn color_map(&self) -> Option<&[[u8; 4]]> {
         self.color_map.as_deref()
