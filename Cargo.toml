@@ -12,6 +12,7 @@ categories = ["science::geo", "parsing", "no-std"]
 include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
 
 [features]
+test-util = []
 default = ["std"]
 ## `std::error::Error` impl for `TiffError` and std float intrinsics. Without it the crate is
 ## `no_std + alloc` and float math falls back to `libm`.

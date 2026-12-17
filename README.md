@@ -32,6 +32,30 @@ Or add this to your `Cargo.toml`:
 cog-header = "0.4"
 ```
 
+## Test fixtures
+
+Enable `test-util` in your `[dev-dependencies]` to build synthetic TIFFs with
+`cog_header::test_util::GeoTiffBuilder`. It adds no dependencies and is off by default.
+Supply stored tile or strip bytes directly. Empty blocks represent sparse data.
+
+```toml
+[dev-dependencies]
+cog-header = { version = "0.4", features = ["test-util"] }
+```
+
+```rust
+# #[cfg(feature = "test-util")] {
+use cog_header::{parse_cog, test_util::GeoTiffBuilder};
+
+let bytes = GeoTiffBuilder::new(16, 16)
+    .tiled(16, 16)
+    .geo_projected(3857, 100., 200., 5.)
+    .pixels_bytes(vec![42; 256])
+    .build();
+assert_eq!(parse_cog(&bytes).unwrap().epsg(), Some(3857));
+# }
+```
+
 ## Remote files
 
 Fetch a prefix, then let `open_with` request the remaining ranges in batches.
