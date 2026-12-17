@@ -2317,13 +2317,15 @@ fn retained_gdal_metadata_items_count_against_metadata_budget() {
 
 #[test]
 fn parse_cog_exposes_raw_tiepoints_and_gcp_poly_coefficients() {
-    // 6 GCPs with quadratic warp: x = col + 0.01 * col^2, y = -row - 0.01 * row^2.
-    let pts: [[f64; 6]; 6] = [
+    // 7 GCPs (> 6 terms so quadratic fit has positive residual DoF) with quadratic warp:
+    // x = col + 0.01 * col^2, y = -row - 0.01 * row^2.
+    let pts: [[f64; 6]; 7] = [
         [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         [50.0, 0.0, 0.0, 75.0, 0.0, 0.0],
         [100.0, 0.0, 0.0, 200.0, 0.0, 0.0],
         [0.0, 50.0, 0.0, 0.0, -75.0, 0.0],
         [50.0, 50.0, 0.0, 75.0, -75.0, 0.0],
+        [100.0, 50.0, 0.0, 200.0, -75.0, 0.0],
         [100.0, 100.0, 0.0, 200.0, -200.0, 0.0],
     ];
     let tiff = crate::fixture::RawTiffBuilder::new(100, 100)
@@ -2332,7 +2334,7 @@ fn parse_cog_exposes_raw_tiepoints_and_gcp_poly_coefficients() {
         .pixels_bytes(vec![0u8; 100 * 100])
         .build();
     let idx = parse_cog(&tiff).unwrap();
-    assert_eq!(idx.tiepoints().len(), 36);
+    assert_eq!(idx.tiepoints().len(), 42);
     assert_eq!(idx.tiepoints().as_chunks::<6>().0, &pts);
     let tr = idx.full_res().transform().unwrap();
     let poly = tr.gcp_poly().expect("nonlinear GCP polynomial");
@@ -2347,7 +2349,7 @@ fn parse_cog_exposes_raw_tiepoints_and_gcp_poly_coefficients() {
     assert_eq!(&poly.inverse_row_coeffs()[6..], &[0.0; 4]);
 
     let parts = idx.into_parts();
-    assert_eq!(parts.tiepoints.len(), 36);
+    assert_eq!(parts.tiepoints.len(), 42);
 }
 
 #[test]
@@ -2421,12 +2423,13 @@ fn explicit_colormap_counts_against_metadata_budget() {
 
 #[test]
 fn gcp_polynomials_on_overviews_count_against_metadata_budget() {
-    let pts: [[f64; 6]; 6] = [
+    let pts: [[f64; 6]; 7] = [
         [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         [50.0, 0.0, 0.0, 75.0, 0.0, 0.0],
         [100.0, 0.0, 0.0, 200.0, 0.0, 0.0],
         [0.0, 50.0, 0.0, 0.0, -75.0, 0.0],
         [50.0, 50.0, 0.0, 75.0, -75.0, 0.0],
+        [100.0, 50.0, 0.0, 200.0, -75.0, 0.0],
         [100.0, 100.0, 0.0, 200.0, -200.0, 0.0],
     ];
     let one_ifd = crate::fixture::RawTiffBuilder::new(100, 100)
