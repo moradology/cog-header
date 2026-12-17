@@ -352,3 +352,22 @@ fn colorinterp_requires_band_scope_and_charges_canonical_metadata() {
     assert_eq!(remaining, 0);
     assert_eq!(bands[0].metadata, [("COLORINTERP".into(), "Alpha".into())]);
 }
+
+#[test]
+fn last_colorinterp_role_wins_per_band() {
+    let xml = r#"<GDALMetadata>
+        <Item name="colorInterp" sample="0">Alpha</Item>
+        <Item name="COLORINTERP" sample="0" role="colorinterp">Undefined</Item>
+        <Item name="X" sample="1" role="colorinterp">Red</Item>
+        <Item name="colorinterp" sample="1">Alpha</Item>
+        <Item name="X" sample="2" role="colorinterp">Alpha</Item>
+        <Item name="X" sample="2" role="colorinterp">Green</Item>
+        <Item name="COLORINTERP" sample="3">Blue</Item>
+    </GDALMetadata>"#;
+    let mut bands = [(); 4].map(|_| OwnedBand::default());
+    let mut remaining = 4096;
+    parse_gdal_metadata(xml, &mut bands, &mut remaining, 4096).unwrap();
+    for (band, value) in bands.iter().zip(["Undefined", "Red", "Green", "Blue"]) {
+        assert_eq!(band.metadata, [("COLORINTERP".into(), value.into())]);
+    }
+}

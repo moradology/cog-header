@@ -181,8 +181,9 @@ pub struct OwnedBand {
     /// A plain `DESCRIPTION` band tag is metadata.
     pub description: String,
     /// Other `(name, value)` items for this band, in file order.
-    /// A GDAL `colorinterp` role is stored as `COLORINTERP`. Its value (including
-    /// `Undefined`) overrides color inferred from photometric and extra-sample tags.
+    /// The last GDAL `colorinterp` role takes precedence over ordinary `COLORINTERP` items.
+    /// Consumers should treat `COLORINTERP` (including `Undefined`) as overriding the color
+    /// interpretation inferred from photometric and extra-sample tags.
     pub metadata: Vec<(String, String)>,
 }
 
@@ -226,8 +227,9 @@ impl<'a> Band<'a> {
     }
 
     /// Other `(name, value)` items for this band, in file order.
-    /// A GDAL `colorinterp` role is stored as `COLORINTERP`. Its value (including
-    /// `Undefined`) overrides color inferred from photometric and extra-sample tags.
+    /// The last GDAL `colorinterp` role takes precedence over ordinary `COLORINTERP` items.
+    /// Consumers should treat `COLORINTERP` (including `Undefined`) as overriding the color
+    /// interpretation inferred from photometric and extra-sample tags.
     #[inline]
     pub fn metadata(self) -> &'a [(String, String)] {
         &self.info.metadata
