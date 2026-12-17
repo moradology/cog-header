@@ -3103,3 +3103,87 @@ fn malformed_fill_order_is_corrupt() {
         ));
     }
 }
+
+#[test]
+fn oversized_blocks_are_bounded_by_unpacked_bytes() {
+    use crate::fixture::RawTiffBuilder;
+
+    for (w, h, count) in [(1 << 31, 16, 4), (16, 1 << 31, 4), (65_536, 65_536, 1)] {
+        let file = RawTiffBuilder::new(64, 64)
+            .tiled(w, h)
+            .tiles_bytes(vec![vec![0]; count])
+            .build();
+        assert!(is_limit(&parse_cog(&file).unwrap_err(), "max_block_bytes"));
+    }
+
+    // Two 16-bit bands require 2 GiB together, but only 1 GiB per planar block.
+    let file = |planar, count| {
+        RawTiffBuilder::new(64, 64)
+            .bands(2)
+            .bps(16)
+            .planar(planar)
+            .tiled(32_768, 16_384)
+            .tiles_bytes(vec![vec![0]; count])
+            .build()
+    };
+    assert!(is_limit(
+        &parse_cog(&file(1, 1)).unwrap_err(),
+        "max_block_bytes"
+    ));
+    parse_cog(&file(2, 2)).unwrap();
+
+    let huge = RawTiffBuilder::new(64, 64)
+        .bps(16)
+        .tiled(u32::MAX, u32::MAX)
+        .pixels_u8(&[0])
+        .build();
+    assert!(matches!(
+        parse_cog(&huge),
+        Err(TiffError::LimitExceeded {
+            limit: "max_block_bytes",
+            actual: u64::MAX,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn tiles_keep_padding_but_strips_clamp_before_size_check() {
+    use crate::fixture::RawTiffBuilder;
+
+    for (w, h) in [
+        (16, 16),
+        (256, 256),
+        (512, 512),
+        (1024, 1024),
+        (4096, 4096),
+        (65_536, 16),
+    ] {
+        let file = RawTiffBuilder::new(10, 10)
+            .tiled(w, h)
+            .pixels_u8(&[0])
+            .build();
+        assert_eq!(
+            parse_cog(&file).unwrap().full_res().layout().block_size(),
+            (w, h)
+        );
+    }
+    let strip = |size| {
+        RawTiffBuilder::new(size, size)
+            .rows_per_strip(u32::MAX)
+            .pixels_u8(&[0])
+            .build()
+    };
+    assert_eq!(
+        parse_cog(&strip(64))
+            .unwrap()
+            .full_res()
+            .layout()
+            .block_size(),
+        (64, 64)
+    );
+    assert!(is_limit(
+        &parse_cog(&strip(65_536)).unwrap_err(),
+        "max_block_bytes"
+    ));
+}

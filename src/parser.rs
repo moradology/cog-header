@@ -20,6 +20,10 @@ use crate::types::{
 // Structural sanity cap on SamplesPerPixel (not a ParseLimits budget).
 const MAX_SAMPLES_PER_PIXEL: u16 = 1024;
 
+// GDAL 3.12.2 rejects tile dimensions above INT_MAX. Apply that ceiling to
+// unpacked bytes so both dimensions and the full decoder buffer fit in i32.
+const MAX_BLOCK_BYTES: u64 = i32::MAX as u64;
+
 #[inline(always)]
 fn type_size(ty: u16) -> Option<u64> {
     match ty {
@@ -1453,6 +1457,7 @@ fn resolve_ifd_block_table(
     raw: RawBlockTables<'_>,
     bo: ByteOrder,
     planes: u64,
+    bytes_per_pixel: u64,
     short_err: &'static str,
 ) -> Result<Option<ResolvedBlockTable>, TiffError> {
     let (block_width, block_height, chunking, offsets, byte_counts) =
@@ -1482,6 +1487,14 @@ fn resolve_ifd_block_table(
         } else {
             return Ok(None);
         };
+
+    // Tiles include padding beyond the image. Strips use the clamped height above.
+    // Two u32 dimensions fit in u64, but the unpacked byte count may overflow.
+    let pixels = u64::from(block_width) * u64::from(block_height);
+    let bytes = pixels.saturating_mul(bytes_per_pixel);
+    if bytes > MAX_BLOCK_BYTES {
+        return Err(TiffError::limit("max_block_bytes", bytes, MAX_BLOCK_BYTES));
+    }
 
     let tiles_across = raw.width.div_ceil(block_width);
     let tiles_down = raw.height.div_ceil(block_height);
@@ -1616,6 +1629,7 @@ fn try_build_mask_ifd(
         raw.take_block_tables(),
         byte_order,
         1,
+        common.sample_type.bytes_per_sample() as u64,
         "mask IFD block table shorter than its block grid",
     )?
     else {
@@ -1896,14 +1910,16 @@ fn finalize_single_ifd(
         }
     }
 
-    let planes: u64 = match raw.planar_config {
-        PlanarConfig::Chunky => 1,
-        PlanarConfig::Planar => raw.samples_per_pixel as u64,
+    let samples = u64::from(raw.samples_per_pixel);
+    let (planes, samples_per_block_pixel) = match raw.planar_config {
+        PlanarConfig::Chunky => (1, samples),
+        PlanarConfig::Planar => (samples, 1),
     };
     let table = resolve_ifd_block_table(
         raw.take_block_tables(),
         byte_order,
         planes,
+        samples_per_block_pixel * sample_type.bytes_per_sample() as u64,
         "truncated tile/strip offset or byte-count table",
     )?
     .ok_or(Unsupported::NotTiled)?;
