@@ -4,8 +4,8 @@
 //! Parses `<Item>` elements via a bounded XML 1.0 event tokenizer (handling comments, CDATA
 //! sections, processing instructions, quoted attribute values, and XML entities in both
 //! attributes and text) into a typed intermediate representation (`GdalMetadataItem`) before
-//! dispatching band roles (`scale`, `offset`, `description`), ordinary default-domain band
-//! metadata, and dataset-scoped `domain="RPC"` / `RPC_PIXEL_IS_AREA` items.
+//! dispatching band roles (`scale`, `offset`, `description`, `colorinterp`), ordinary
+//! default-domain band metadata, and dataset-scoped `domain="RPC"` / `RPC_PIXEL_IS_AREA` items.
 
 use crate::error::TiffError;
 use crate::index::OwnedBand;
@@ -545,19 +545,19 @@ pub(crate) fn extract_gdal_rpc_items(xml: &str) -> (Vec<(String, String)>, bool)
 /// Parse TIFF tag 42112 (`GDAL_METADATA`) into `bands`, charging retained allocations against
 /// `budget` (`max_metadata_bytes`).
 ///
-/// Matches GDAL 3.12 (`GTiffDataset::ReadMetadata`) dispatch order:
-/// 1. Recognized band roles (`scale`, `offset`, `description`) with a valid `sample` index are
-///    applied regardless of `domain`.
-/// 2. Any other non-empty `role` (e.g. `role="unit"`, `role="unittype"`) is ignored rather than
-///    leaked into `Band::metadata()`.
-/// 3. Ordinary metadata (`role` empty) is retained only for the default domain (`domain` empty)
-///    and a valid in-range `sample` index.
+/// For a valid band sample, dispatch items as follows:
+/// 1. Apply finite scale and offset values regardless of domain.
+/// 2. Set the description regardless of domain.
+/// 3. Store the last `colorinterp` role from any domain as `COLORINTERP`.
+/// 4. Retain role-less default-domain metadata unless it conflicts with that override.
+///    Ignore all other items.
 pub(crate) fn parse_gdal_metadata(
     xml: &str,
     bands: &mut [OwnedBand],
     budget: &mut usize,
     max_limit: usize,
 ) -> Result<(), TiffError> {
+    let mut color_slots: Vec<Option<usize>> = alloc::vec![None; bands.len()];
     for item in GdalMetadataItems::new(xml) {
         if item.oversized || item.name.is_empty() {
             continue;
@@ -580,6 +580,7 @@ pub(crate) fn parse_gdal_metadata(
             continue;
         }
 
+        // 2. Description
         if item.role.eq_ignore_ascii_case("description") {
             if let SampleScope::Band(idx) = item.sample
                 && let Some(band) = bands.get_mut(idx)
@@ -590,28 +591,43 @@ pub(crate) fn parse_gdal_metadata(
             continue;
         }
 
-        // 2. Any other non-empty role (e.g. `role="unit"`) must not leak into ordinary metadata.
-        if !item.role.is_empty() {
+        let SampleScope::Band(idx) = item.sample else {
             continue;
-        }
-
-        // 3. Ordinary metadata is filtered to the default domain and valid band scope.
-        if !item.domain.is_empty() {
+        };
+        let Some(band) = bands.get_mut(idx) else {
             continue;
-        }
+        };
 
-        if let SampleScope::Band(idx) = item.sample
-            && idx < bands.len()
-        {
-            charge(
-                budget,
-                core::mem::size_of::<(String, String)>() + item.name.len() + item.text.len(),
-                max_limit,
-            )?;
-            bands[idx]
-                .metadata
-                .push((item.name.into_owned(), item.text.into_owned()));
+        // 3. The role determines the key even for a custom item name or domain.
+        let is_color = item.role.eq_ignore_ascii_case("colorinterp");
+        let name = if is_color {
+            Cow::Borrowed("COLORINTERP")
+        } else if item.role.is_empty() && item.domain.is_empty() {
+            // 4. Ordinary metadata cannot shadow a role.
+            if color_slots[idx].is_some() && item.name.eq_ignore_ascii_case("colorinterp") {
+                continue;
+            }
+            item.name
+        } else {
+            continue;
+        };
+
+        charge(
+            budget,
+            core::mem::size_of::<(String, String)>() + name.len() + item.text.len(),
+            max_limit,
+        )?;
+        if is_color {
+            if let Some(slot) = color_slots[idx] {
+                band.metadata[slot].1 = item.text.into_owned();
+                continue;
+            }
+            band.metadata
+                .retain(|(key, _)| !key.eq_ignore_ascii_case("colorinterp"));
+            color_slots[idx] = Some(band.metadata.len());
         }
+        band.metadata
+            .push((name.into_owned(), item.text.into_owned()));
     }
     Ok(())
 }

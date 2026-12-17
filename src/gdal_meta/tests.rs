@@ -328,3 +328,46 @@ fn metadata_depth_is_bounded_before_dispatch() {
     );
     assert_eq!(GdalMetadataItems::new(&xml).next(), None);
 }
+
+#[test]
+fn colorinterp_requires_band_scope_and_charges_canonical_metadata() {
+    let xml = r#"<GDALMetadata>
+        <Item name="X" role="colorinterp">Red</Item>
+        <Item name="X" sample="bad" role="colorinterp">Green</Item>
+        <Item name="X" sample="1" role="colorinterp">Blue</Item>
+        <Item name="X" sample="0" role="unit">m</Item>
+        <Item name="X" sample="0" domain="custom" role="COLORINTERP">Alpha</Item>
+    </GDALMetadata>"#;
+    let cost = core::mem::size_of::<(String, String)>() + "COLORINTERP".len() + "Alpha".len();
+    let mut bands = [OwnedBand::default()];
+    let mut remaining = cost - 1;
+    assert!(
+        matches!(parse_gdal_metadata(xml, &mut bands, &mut remaining, cost - 1),
+        Err(TiffError::LimitExceeded { limit: "max_metadata_bytes", actual, max })
+        if actual == cost as u64 && max == (cost - 1) as u64)
+    );
+    assert!(bands[0].metadata.is_empty());
+    remaining = cost;
+    parse_gdal_metadata(xml, &mut bands, &mut remaining, cost).unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(bands[0].metadata, [("COLORINTERP".into(), "Alpha".into())]);
+}
+
+#[test]
+fn last_colorinterp_role_wins_per_band() {
+    let xml = r#"<GDALMetadata>
+        <Item name="colorInterp" sample="0">Alpha</Item>
+        <Item name="COLORINTERP" sample="0" role="colorinterp">Undefined</Item>
+        <Item name="X" sample="1" role="colorinterp">Red</Item>
+        <Item name="colorinterp" sample="1">Alpha</Item>
+        <Item name="X" sample="2" role="colorinterp">Alpha</Item>
+        <Item name="X" sample="2" role="colorinterp">Green</Item>
+        <Item name="COLORINTERP" sample="3">Blue</Item>
+    </GDALMetadata>"#;
+    let mut bands = [(); 4].map(|_| OwnedBand::default());
+    let mut remaining = 4096;
+    parse_gdal_metadata(xml, &mut bands, &mut remaining, 4096).unwrap();
+    for (band, value) in bands.iter().zip(["Undefined", "Red", "Green", "Blue"]) {
+        assert_eq!(band.metadata, [("COLORINTERP".into(), value.into())]);
+    }
+}
