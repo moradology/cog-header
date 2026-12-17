@@ -117,7 +117,7 @@ enum XmlEvent<'a> {
 }
 
 /// Zero-allocation XML 1.0 event tokenizer that skips comments (`<!-- ... -->`),
-/// processing instructions (`<? ... ?>`), and declarations (`<!...>`).
+/// processing instructions (`<? ... ?>`), and simple document type declarations.
 struct XmlTokenizer<'a> {
     rest: &'a str,
 }
@@ -142,65 +142,46 @@ impl<'a> Iterator for XmlTokenizer<'a> {
 
             // `self.rest` starts with `<`.
             if let Some(comment) = self.rest.strip_prefix("<!--") {
-                let Some(end) = comment.find("-->") else {
-                    self.rest = "";
+                let end = comment.find("--")?;
+                if !comment[end..].starts_with("-->") {
                     return None;
-                };
+                }
                 self.rest = &comment[end + 3..];
                 continue;
             }
 
             if let Some(cdata) = self.rest.strip_prefix("<![CDATA[") {
-                let Some(end) = cdata.find("]]>") else {
-                    self.rest = "";
-                    return None;
-                };
+                let end = cdata.find("]]>")?;
                 let content = &cdata[..end];
                 self.rest = &cdata[end + 3..];
                 return Some(XmlEvent::CData(content));
             }
 
             if let Some(pi) = self.rest.strip_prefix("<?") {
-                let Some(end) = pi.find("?>") else {
-                    self.rest = "";
-                    return None;
-                };
+                let end = pi.find("?>")?;
                 self.rest = &pi[end + 2..];
                 continue;
             }
 
-            if let Some(decl) = self.rest.strip_prefix("<!") {
-                let Some(end) = find_tag_end(decl) else {
-                    self.rest = "";
-                    return None;
-                };
+            if let Some(decl) = self.rest.strip_prefix("<!DOCTYPE ") {
+                let end = find_tag_end(decl)?;
                 self.rest = &decl[end + 1..];
                 continue;
             }
 
             if let Some(after_end) = self.rest.strip_prefix("</") {
-                let Some(gt) = after_end.find('>') else {
-                    self.rest = "";
-                    return None;
-                };
-                let name = after_end[..gt].trim();
+                let gt = after_end.find('>')?;
+                let name = after_end[..gt].trim_ascii_end();
                 self.rest = &after_end[gt + 1..];
                 return Some(XmlEvent::EndTag { name });
             }
 
             let after_lt = &self.rest[1..];
-            let first = after_lt.as_bytes().first().copied();
-            if first.is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/' | b'<')) {
-                // Malformed stray `<`; emit as literal text and advance by one byte.
-                self.rest = after_lt;
-                return Some(XmlEvent::Text("<"));
-            }
-
-            let Some(tag_end) = find_tag_end(after_lt) else {
-                self.rest = "";
-                return None;
-            };
+            let tag_end = find_tag_end(after_lt)?;
             let inside = &after_lt[..tag_end];
+            if inside.contains('<') {
+                return None;
+            }
             self.rest = &after_lt[tag_end + 1..];
 
             let name_end = inside
@@ -210,7 +191,7 @@ impl<'a> Iterator for XmlTokenizer<'a> {
                 .unwrap_or(inside.len());
             let name = &inside[..name_end];
             let raw_attrs = &inside[name_end..];
-            let empty = raw_attrs.trim_end().ends_with('/');
+            let empty = raw_attrs.ends_with('/');
             return Some(XmlEvent::StartTag {
                 name,
                 raw_attrs,
@@ -234,65 +215,96 @@ struct RawItemAttrs<'a> {
 ///
 /// Skips over single- and double-quoted attribute values so substrings like `role="scale"` or
 /// `domain="xml:ESRI"` inside another attribute's value are never mistaken for attributes.
-fn parse_item_attrs<'a>(attrs: &'a str) -> RawItemAttrs<'a> {
+fn parse_item_attrs(mut attrs: &str) -> Option<RawItemAttrs<'_>> {
     let mut out = RawItemAttrs::default();
-    let bytes = attrs.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+    attrs = attrs.strip_suffix('/').unwrap_or(attrs);
+    while !attrs.is_empty() {
+        let trimmed = attrs.trim_ascii_start();
+        if trimmed.len() == attrs.len() {
+            return None;
         }
-        if i >= bytes.len() || bytes[i] == b'/' {
+        if trimmed.is_empty() {
             break;
         }
-        let name_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && !matches!(bytes[i], b'=' | b'/' | b'"' | b'\'')
-        {
-            i += 1;
+        let end = trimmed.find(|c: char| c.is_ascii_whitespace() || c == '=')?;
+        let key = &trimmed[..end];
+        if !valid_xml_name(key) {
+            return None;
         }
-        let key = &attrs[name_start..i];
-        if key.is_empty() {
-            i += 1;
-            continue;
+        let quoted = trimmed[end..]
+            .trim_ascii_start()
+            .strip_prefix('=')?
+            .trim_ascii_start();
+        let quote = quoted.chars().next().filter(|&c| matches!(c, '"' | '\''))?;
+        let (val, rest) = quoted[1..].split_once(quote)?;
+        attrs = rest;
+        if key.eq_ignore_ascii_case("name") {
+            out.name.get_or_insert(val);
+        } else if key.eq_ignore_ascii_case("domain") {
+            out.domain.get_or_insert(val);
+        } else if key.eq_ignore_ascii_case("role") {
+            out.role.get_or_insert(val);
+        } else if key.eq_ignore_ascii_case("sample") {
+            out.sample.get_or_insert(val);
         }
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            continue;
-        }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let quote = bytes[i];
-        if quote != b'"' && quote != b'\'' {
-            continue;
-        }
-        i += 1;
-        let val_start = i;
-        while i < bytes.len() && bytes[i] != quote {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let val = &attrs[val_start..i];
-        i += 1;
-        match key {
-            "name" if out.name.is_none() => out.name = Some(val),
-            "domain" if out.domain.is_none() => out.domain = Some(val),
-            "role" if out.role.is_none() => out.role = Some(val),
-            "sample" if out.sample.is_none() => out.sample = Some(val),
+    }
+    Some(out)
+}
+
+fn valid_xml_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().enumerate().all(|(i, b)| {
+            !b.is_ascii()
+                || b.is_ascii_alphabetic()
+                || matches!(b, b'_' | b':')
+                || (i > 0 && (b.is_ascii_digit() || matches!(b, b'-' | b'.')))
+        })
+}
+
+/// Validate the entire document before either consumer can apply a partial result.
+/// Borrow names from the input and cap stack space independently of the tag size.
+fn valid_metadata_document(xml: &str) -> bool {
+    let mut stack = [""; 64];
+    let mut depth = 0;
+    let mut seen_root = false;
+    let mut tokens = XmlTokenizer::new(xml);
+    for event in tokens.by_ref() {
+        match event {
+            XmlEvent::StartTag {
+                name,
+                raw_attrs,
+                empty,
+            } => {
+                if depth == 0 {
+                    if seen_root || !name.eq_ignore_ascii_case("GDALMetadata") {
+                        return false;
+                    }
+                    seen_root = true;
+                }
+                if depth == stack.len()
+                    || !valid_xml_name(name)
+                    || parse_item_attrs(raw_attrs).is_none()
+                {
+                    return false;
+                }
+                if !empty {
+                    stack[depth] = name;
+                    depth += 1;
+                }
+            }
+            XmlEvent::EndTag { name } => {
+                if depth == 0 || !stack[depth - 1].eq_ignore_ascii_case(name) {
+                    return false;
+                }
+                depth -= 1;
+            }
+            XmlEvent::Text(text) if depth == 0 && !text.trim_ascii().is_empty() => return false,
+            XmlEvent::CData(_) if depth == 0 => return false,
             _ => {}
         }
     }
-    out
+    // A truncated token ends iteration with its unconsumed suffix still present.
+    seen_root && depth == 0 && tokens.rest.is_empty()
 }
 
 /// Scope derived from an `<Item>` element's `sample` attribute.
@@ -323,12 +335,18 @@ struct GdalMetadataItem<'a> {
 /// Iterator producing typed [`GdalMetadataItem`] values from a `GDAL_METADATA` XML payload.
 struct GdalMetadataItems<'a> {
     tokens: XmlTokenizer<'a>,
+    depth: usize,
 }
 
 impl<'a> GdalMetadataItems<'a> {
     fn new(xml: &'a str) -> Self {
         Self {
-            tokens: XmlTokenizer::new(xml),
+            tokens: XmlTokenizer::new(if valid_metadata_document(xml) {
+                xml
+            } else {
+                ""
+            }),
+            depth: 0,
         }
     }
 }
@@ -338,21 +356,25 @@ impl<'a> Iterator for GdalMetadataItems<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let event = self.tokens.next()?;
-            let XmlEvent::StartTag {
-                name: "Item",
-                raw_attrs,
-                empty,
-            } = event
-            else {
-                continue;
+            // The body loop consumes the matching end tag for each direct Item.
+            let raw = match self.tokens.next()? {
+                XmlEvent::StartTag {
+                    name,
+                    raw_attrs,
+                    empty: false,
+                } if self.depth == 1 && name.eq_ignore_ascii_case("Item") => {
+                    parse_item_attrs(raw_attrs)?
+                }
+                XmlEvent::StartTag { empty: false, .. } => {
+                    self.depth += 1;
+                    continue;
+                }
+                XmlEvent::EndTag { .. } => {
+                    self.depth -= 1;
+                    continue;
+                }
+                _ => continue,
             };
-            // Self-closing `<Item .../>` carries no body.
-            if empty {
-                continue;
-            }
-
-            let raw = parse_item_attrs(raw_attrs);
 
             // Accumulate body text/CDATA until the matching `</Item>`, staying bounded by
             // `MAX_ITEM_BYTES`. Comments and PIs are skipped transparently by `XmlTokenizer`.
@@ -364,14 +386,10 @@ impl<'a> Iterator for GdalMetadataItems<'a> {
 
             for ev in self.tokens.by_ref() {
                 match ev {
-                    XmlEvent::StartTag {
-                        name: "Item",
-                        empty: false,
-                        ..
-                    } => {
+                    XmlEvent::StartTag { empty: false, .. } => {
                         depth += 1;
                     }
-                    XmlEvent::EndTag { name: "Item" } => {
+                    XmlEvent::EndTag { .. } => {
                         if depth == 0 {
                             closed = true;
                             break;
