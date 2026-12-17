@@ -158,6 +158,74 @@ fn duplicate_lerc_parameters_rejected() {
 }
 
 #[test]
+fn minisblack_synthesizes_only_for_single_band_bilevel_images() {
+    use crate::fixture::RawTiffBuilder;
+    let image = |bits: u16, bands: u16| {
+        RawTiffBuilder::new(8, 1)
+            .bps(bits)
+            .bands(bands)
+            .photometric(1)
+            .pixels_bytes(vec![0; usize::from(bits * bands)])
+    };
+    let black = [0, 0, 0, 255];
+    let white = [255; 4];
+    let bilevel = image(1, 1).build();
+    assert_eq!(
+        parse_cog(&bilevel).unwrap().color_map().unwrap(),
+        &[black, white]
+    );
+    let inverted = image(1, 1).photometric(0).build();
+    assert_eq!(
+        parse_cog(&inverted).unwrap().color_map().unwrap(),
+        &[white, black]
+    );
+    for (bits, bands) in [(4, 1), (8, 1), (1, 2), (1, 3)] {
+        let buf = image(bits, bands).build();
+        assert_eq!(
+            parse_cog(&buf).unwrap().color_map(),
+            None,
+            "{bits} bits, {bands} bands"
+        );
+    }
+    assert_eq!(min_budget(&bilevel), min_budget(&image(8, 1).build()) + 8);
+}
+
+#[test]
+fn bilevel_minisblack_preserves_explicit_palette() {
+    let buf = crate::fixture::RawTiffBuilder::new(8, 1)
+        .bps(1)
+        .photometric(1)
+        .colormap(vec![65535, 0, 0, 65535, 0, 0])
+        .pixels_bytes(vec![0])
+        .build();
+    assert_eq!(
+        parse_cog(&buf).unwrap().color_map().unwrap(),
+        &[[255, 0, 0, 255], [0, 255, 0, 255]]
+    );
+}
+
+#[test]
+fn leading_bilevel_minisblack_mask_does_not_supply_image_palette() {
+    use crate::fixture::RawTiffBuilder;
+    let buf = RawTiffBuilder::new(8, 8)
+        .new_subfile_type(4)
+        .bps(1)
+        .photometric(1)
+        .tiled(8, 8)
+        .pixels_bytes(vec![0; 8])
+        .page(
+            RawTiffBuilder::new(8, 8)
+                .photometric(1)
+                .tiled(8, 8)
+                .pixels_bytes(vec![0; 64]),
+        )
+        .build();
+    let idx = parse_cog(&buf).unwrap();
+    assert!(idx.full_res().mask().is_some());
+    assert_eq!(idx.color_map(), None);
+}
+
+#[test]
 fn miniswhite_synthesizes_inverted_grayscale_palette() {
     let buf = crate::fixture::RawTiffBuilder::new(4, 4)
         .photometric(0)
