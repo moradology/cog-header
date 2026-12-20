@@ -15,7 +15,7 @@
 //! | Levels, tiles and their bytes | [`CogIndex::levels`], [`Ifd::tile`], [`Ifd::tiles`], [`Tile`], [`TileLocation`] |
 //! | Pixel ↔ CRS | [`Ifd::transform`], [`PixelTransform`], [`GeorefSource`] |
 //! | CRS / EPSG | [`CogIndex::epsg`], [`GeoKeys`] |
-//! | Nodata, scale/offset, band metadata | [`CogIndex::nodata`], [`CogIndex::band`] |
+//! | Nodata, scale/offset, color interpretation, band metadata | [`CogIndex::nodata`], [`CogIndex::band`], [`Band`] |
 //! | GCPs | [`fit_gcps`], [`GcpFit`], [`GcpPoly`] |
 //! | RPC00B (tag 50844, GDAL `RPC` domain, `.RPB`) | [`CogIndex::rpc`], [`Rpc`] |
 //! | Tag and field-type IDs | [`tags`] |

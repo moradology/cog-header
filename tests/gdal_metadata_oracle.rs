@@ -720,19 +720,25 @@ fn gdal_metadata_domain_qualified_band_roles_match_gdal_3_12_52() {
     assert!((b0.scale() - 999.0).abs() < 1e-12);
 }
 
-/// Regression oracle for #52 (part 2): non-empty `role="..."` items other than
-/// `scale`/`offset`/`description` (such as `role="unit"`) must not leak into `Band::metadata()`.
+/// GDAL 3.12.2 (`rasterio` `tags(1)`) keeps default-domain items as band metadata unless their
+/// role is `scale`, `offset`, `unittype`, `description` or `colorinterp`: `role="unit"` and a
+/// role-less `COLORINTERP` item are ordinary metadata, `role="unittype"` is the band unit.
 #[test]
-fn gdal_metadata_role_unit_does_not_leak_into_band_metadata_52() {
+fn gdal_metadata_unrecognized_roles_and_plain_colorinterp_are_band_metadata() {
     let xml = r#"<GDALMetadata>
         <Item name="UNITTYPE" sample="0" role="unit">m</Item>
+        <Item name="UNITTYPE" sample="0" role="unittype">K</Item>
+        <Item name="COLORINTERP" sample="0">custom_tag_value</Item>
     </GDALMetadata>"#;
     let idx = parse_cog(&build_tiff_with_gdal_metadata(1, xml)).unwrap();
     let b0 = idx.band(0).unwrap();
-    assert!(
-        b0.metadata().is_empty(),
-        "role=unit must not leak into ordinary band metadata, got {:?}",
-        b0.metadata()
+    assert_eq!(b0.color_interp(), None);
+    assert_eq!(
+        b0.metadata(),
+        [
+            ("UNITTYPE".to_string(), "m".to_string()),
+            ("COLORINTERP".to_string(), "custom_tag_value".to_string()),
+        ]
     );
 }
 

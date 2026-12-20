@@ -3288,9 +3288,10 @@ fn colorinterp_overrides_are_visible_without_changing_rgb_extra_samples() {
             .build();
         let cog = parse_cog(&buf).unwrap();
         assert_eq!(cog.full_res().layout().extra_samples(), &[extra]);
-        assert!(cog.band(2).unwrap().metadata().is_empty());
-        let expected = [("COLORINTERP".to_owned(), value.to_owned())];
-        assert_eq!(cog.band(3).unwrap().metadata(), expected);
-        assert_eq!(cog.into_parts().bands[3].metadata, expected);
+        assert_eq!(cog.band(2).unwrap().color_interp(), None);
+        assert_eq!(cog.band(3).unwrap().color_interp(), Some(value));
+        assert!(cog.band(3).unwrap().metadata().is_empty());
+        let band = &cog.into_parts().bands[3];
+        assert_eq!(band.color_interp.as_deref(), Some(value));
     }
 }

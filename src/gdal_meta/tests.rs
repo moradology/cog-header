@@ -216,7 +216,7 @@ fn structured_parser_handles_body_comments_cdata_roles_and_rpc_scope() {
     let bands = parse_bands(xml, 2);
     assert_eq!(bands[0].description, "AB  ");
     assert!((bands[0].scale - 0.25).abs() < 1e-12);
-    assert!(bands[0].metadata.is_empty());
+    assert_eq!(bands[0].metadata, [("UNITTYPE".into(), "m".into())]);
     assert_eq!(bands[1].description, "");
 
     let (rpc_items, pixel_is_area) = extract_gdal_rpc_items(xml);
@@ -330,44 +330,37 @@ fn metadata_depth_is_bounded_before_dispatch() {
 }
 
 #[test]
-fn colorinterp_requires_band_scope_and_charges_canonical_metadata() {
+fn colorinterp_role_is_separate_from_metadata() {
+    // GDAL 3.12.2: the last role wins in any domain but IMAGE_STRUCTURE; a role-less
+    // COLORINTERP item is ordinary metadata whatever its position.
     let xml = r#"<GDALMetadata>
+        <Item name="COLORINTERP" sample="0">custom_tag_value</Item>
+        <Item name="X" sample="1" role="colorinterp" domain="custom">Red</Item>
+        <Item name="COLORINTERP" sample="1">Blue</Item>
+        <Item name="X" sample="1" role="ColorInterp">Green</Item>
+        <Item name="X" sample="2" role="colorinterp" domain="IMAGE_STRUCTURE">Red</Item>
+        <Item name="OVERVIEW_RESAMPLING" sample="3" role="colorinterp" domain="image_structure">Alpha</Item>
         <Item name="X" role="colorinterp">Red</Item>
-        <Item name="X" sample="bad" role="colorinterp">Green</Item>
-        <Item name="X" sample="1" role="colorinterp">Blue</Item>
-        <Item name="X" sample="0" role="unit">m</Item>
-        <Item name="X" sample="0" domain="custom" role="COLORINTERP">Alpha</Item>
     </GDALMetadata>"#;
-    let cost = core::mem::size_of::<(String, String)>() + "COLORINTERP".len() + "Alpha".len();
-    let mut bands = [Band::default()];
-    let mut remaining = cost - 1;
-    assert!(
-        matches!(parse_gdal_metadata(xml, &mut bands, &mut remaining, cost - 1),
-        Err(TiffError::LimitExceeded { limit: "max_metadata_bytes", actual, max })
-        if actual == cost as u64 && max == (cost - 1) as u64)
-    );
-    assert!(bands[0].metadata.is_empty());
-    remaining = cost;
-    parse_gdal_metadata(xml, &mut bands, &mut remaining, cost).unwrap();
-    assert_eq!(remaining, 0);
-    assert_eq!(bands[0].metadata, [("COLORINTERP".into(), "Alpha".into())]);
-}
+    let bands = parse_bands(xml, 4);
+    let color: Vec<_> = bands.iter().map(|b| b.color_interp.as_deref()).collect();
+    assert_eq!(color, [None, Some("Green"), None, Some("Alpha")]);
+    let custom = [("COLORINTERP".to_owned(), "custom_tag_value".to_owned())];
+    assert_eq!(bands[0].metadata, custom);
+    assert_eq!(bands[1].metadata, [("COLORINTERP".into(), "Blue".into())]);
+    assert!(bands[2].metadata.is_empty() && bands[3].metadata.is_empty());
 
-#[test]
-fn last_colorinterp_role_wins_per_band() {
-    let xml = r#"<GDALMetadata>
-        <Item name="colorInterp" sample="0">Alpha</Item>
-        <Item name="COLORINTERP" sample="0" role="colorinterp">Undefined</Item>
-        <Item name="X" sample="1" role="colorinterp">Red</Item>
-        <Item name="colorinterp" sample="1">Alpha</Item>
-        <Item name="X" sample="2" role="colorinterp">Alpha</Item>
-        <Item name="X" sample="2" role="colorinterp">Green</Item>
-        <Item name="COLORINTERP" sample="3">Blue</Item>
-    </GDALMetadata>"#;
-    let mut bands = [(); 4].map(|_| Band::default());
-    let mut remaining = 4096;
-    parse_gdal_metadata(xml, &mut bands, &mut remaining, 4096).unwrap();
-    for (band, value) in bands.iter().zip(["Undefined", "Red", "Green", "Blue"]) {
-        assert_eq!(band.metadata, [("COLORINTERP".into(), value.into())]);
-    }
+    let xml =
+        r#"<GDALMetadata><Item name="X" sample="0" role="colorinterp">Alpha</Item></GDALMetadata>"#;
+    let mut bands = [Band::default()];
+    let mut remaining = 4;
+    assert!(matches!(
+        parse_gdal_metadata(xml, &mut bands, &mut remaining, 4),
+        Err(TiffError::LimitExceeded {
+            limit: "max_metadata_bytes",
+            actual: 5,
+            max: 4
+        })
+    ));
+    assert_eq!(bands[0].color_interp, None);
 }
