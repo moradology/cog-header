@@ -1,7 +1,8 @@
 //! Geospatial leaf types: [`Affine2D`], [`PixelTransform`], GeoTIFF [`GeoKeys`], GCP polynomial
 //! fits ([`GcpPoly`], [`GcpFit`], [`fit_gcps`]), and RPC00B ([`RpcCoeffs`], [`Rpc`]).
 //!
-//! Geometry and metadata come from pure-proj-core and pure-proj-sensor. TIFF parsing and error mapping stay here.
+//! Geometry and metadata come from pure-proj-core and pure-proj-sensor ([`Affine2D`], [`GeoKeys`]
+//! and [`RpcCoeffs`] are their types). TIFF parsing and error mapping stay here.
 
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -11,6 +12,7 @@ use crate::error::TiffError;
 use pure_proj_sensor::{self as geometry, InversionPolicy};
 
 pub use pure_proj_core::{Affine2D, GeoKeys};
+pub use pure_proj_sensor::RpcCoeffs;
 
 /// Order of a nonlinear [`GcpPoly`] warp (order-1 fits are represented as exact affines).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,6 +29,9 @@ pub enum PolyOrder {
 ///
 /// Monomial basis (up to 10 terms for order 3):
 /// `1, u, v, u^2, u*v, v^2, u^3, u^2*v, u*v^2, v^3`
+///
+/// Converts into the wrapped [`pure_proj_sensor::GcpPoly`] with [`From`] and [`AsRef`], so callers
+/// that use that crate can take the fit (already scaled for each overview) without refitting.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GcpPoly(geometry::GcpPoly);
 
@@ -152,6 +157,20 @@ impl GcpPoly {
     /// `col_full = col_ov * scale_x` and `row_full = row_ov * scale_y`.
     pub(crate) fn scaled_for_overview(&self, scale_x: f64, scale_y: f64) -> Self {
         Self(self.0.scaled_for_overview(scale_x, scale_y))
+    }
+}
+
+impl From<GcpPoly> for geometry::GcpPoly {
+    #[inline]
+    fn from(poly: GcpPoly) -> Self {
+        poly.0
+    }
+}
+
+impl AsRef<geometry::GcpPoly> for GcpPoly {
+    #[inline]
+    fn as_ref(&self) -> &geometry::GcpPoly {
+        &self.0
     }
 }
 
@@ -289,85 +308,19 @@ impl PixelTransform {
     }
 }
 
-/// RPC00B rational polynomial camera model coefficients (GeoTIFF Tag 50844 / GDAL `RPC` domain / `.RPB`).
-///
-/// Plain, unvalidated data; [`Rpc::new`] validates it.
+/// Validated RPC00B camera model: the only form a [`crate::CogIndex`] accepts.
 ///
 /// # Coordinate convention
 ///
-/// Field declarations follow the GeoTIFF Tag 50844 / RPC00B specification order (`line_off`
+/// [`RpcCoeffs`] fields follow the GeoTIFF Tag 50844 / RPC00B specification order (`line_off`
 /// before `samp_off`, `lat_off` before `long_off`), where `line` is the image row (`y`) and
-/// `samp` is the image column (`x`).
-///
-/// By contrast, [`Rpc::tangent_affine`] uses GDAL's `(x, y)` order: it maps full-resolution
-/// pixel-corner `(col, row)` (= `(samp, line)`) to WGS84 `(lon_deg, lat_deg)` (longitude first,
-/// latitude second).
+/// `samp` is the image column (`x`). [`Self::tangent_affine`] uses GDAL's `(x, y)` order instead:
+/// it maps full-resolution pixel-corner `(col, row)` (= `(samp, line)`) to WGS84
+/// `(lon_deg, lat_deg)`.
 ///
 /// Unless `pixel_is_area` is `true` (GDAL `RPC_PIXEL_IS_AREA=YES`), `(0.0, 0.0)` in RPC image
-/// coordinates is the centre of the top-left pixel `(0, 0)`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RpcCoeffs {
-    /// `ERR_BIAS`: RMS bias error in metres (`-1.0` when unknown).
-    pub err_bias: f64,
-    /// `ERR_RAND`: RMS random error in metres (`-1.0` when unknown).
-    pub err_rand: f64,
-    /// `LINE_OFF`: line offset.
-    pub line_off: f64,
-    /// `SAMP_OFF`: sample offset.
-    pub samp_off: f64,
-    /// `LAT_OFF`: latitude offset (degrees).
-    pub lat_off: f64,
-    /// `LONG_OFF`: longitude offset (degrees).
-    pub long_off: f64,
-    /// `HEIGHT_OFF`: height offset (metres).
-    pub height_off: f64,
-    /// `LINE_SCALE`: line scale.
-    pub line_scale: f64,
-    /// `SAMP_SCALE`: sample scale.
-    pub samp_scale: f64,
-    /// `LAT_SCALE`: latitude scale.
-    pub lat_scale: f64,
-    /// `LONG_SCALE`: longitude scale.
-    pub long_scale: f64,
-    /// `HEIGHT_SCALE`: height scale.
-    pub height_scale: f64,
-    /// `LINE_NUM_COEFF_1..20`.
-    pub line_num_coeff: [f64; 20],
-    /// `LINE_DEN_COEFF_1..20`.
-    pub line_den_coeff: [f64; 20],
-    /// `SAMP_NUM_COEFF_1..20`.
-    pub samp_num_coeff: [f64; 20],
-    /// `SAMP_DEN_COEFF_1..20`.
-    pub samp_den_coeff: [f64; 20],
-    /// GDAL `RPC_PIXEL_IS_AREA=YES`: image coordinates refer to pixel corners, not centres.
-    pub pixel_is_area: bool,
-}
-
-impl RpcCoeffs {
-    fn sensor(&self) -> geometry::RpcCoeffs {
-        geometry::RpcCoeffs {
-            err_bias: self.err_bias,
-            err_rand: self.err_rand,
-            line_off: self.line_off,
-            samp_off: self.samp_off,
-            lat_off: self.lat_off,
-            long_off: self.long_off,
-            height_off: self.height_off,
-            line_scale: self.line_scale,
-            samp_scale: self.samp_scale,
-            lat_scale: self.lat_scale,
-            long_scale: self.long_scale,
-            height_scale: self.height_scale,
-            line_num_coeff: self.line_num_coeff,
-            line_den_coeff: self.line_den_coeff,
-            samp_num_coeff: self.samp_num_coeff,
-            samp_den_coeff: self.samp_den_coeff,
-            pixel_is_area: self.pixel_is_area,
-        }
-    }
-}
-
-/// Validated RPC00B camera model: the only form a [`crate::CogIndex`] accepts.
+/// coordinates is the centre of the top-left pixel `(0, 0)`. The parsers set `err_bias` and
+/// `err_rand` to `-1.0` when the source omits them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rpc {
     coeffs: RpcCoeffs,
@@ -383,7 +336,6 @@ impl Rpc {
     /// polynomial is identically zero, or the tangent affine at the model origin is singular.
     pub fn new(coeffs: RpcCoeffs) -> Result<Self, TiffError> {
         let tangent = coeffs
-            .sensor()
             .validate_and_tangent_with(InversionPolicy::Normalized)
             .map_err(|err| {
                 TiffError::invalid_rpc(match err {

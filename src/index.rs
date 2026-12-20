@@ -179,10 +179,18 @@ pub struct Band {
     /// GDAL band description (empty when absent). Only the `description` role sets this value.
     /// A plain `DESCRIPTION` band tag is metadata.
     pub description: String,
-    /// Other `(name, value)` items for this band, in file order.
-    /// The last GDAL `colorinterp` role takes precedence over ordinary `COLORINTERP` items.
-    /// Consumers should treat `COLORINTERP` (including `Undefined`) as overriding the color
-    /// interpretation inferred from photometric and extra-sample tags.
+    /// GDAL color interpretation written by the last `role="colorinterp"` item, as stored
+    /// (for example `"Alpha"` or `"Undefined"`); `None` when there is none.
+    /// When present it replaces the interpretation inferred from photometric and extra-sample
+    /// tags. GDAL matches the value case-insensitively against its color interpretation names
+    /// (`"grey"` is accepted for gray). Any other value gives `Undefined`, and GDAL also reports the
+    /// value as the band metadata item `COLOR_INTERPRETATION`.
+    /// A plain `COLORINTERP` band tag is metadata and does not set this value.
+    pub color_interp: Option<String>,
+    /// Ordinary `(name, value)` band metadata, in file order: default-domain items without one
+    /// of the GDAL roles `scale`, `offset`, `unittype`, `description` or `colorinterp`.
+    /// GDAL reports these as band metadata, keeping only the last value for a name (compared
+    /// ignoring ASCII case); duplicates are kept here.
     pub metadata: Vec<(String, String)>,
 }
 
@@ -192,6 +200,7 @@ impl Default for Band {
             scale: 1.0,
             offset: 0.0,
             description: String::new(),
+            color_interp: None,
             metadata: Vec::new(),
         }
     }
@@ -219,10 +228,22 @@ impl Band {
         &self.description
     }
 
-    /// Other `(name, value)` items for this band, in file order.
-    /// The last GDAL `colorinterp` role takes precedence over ordinary `COLORINTERP` items.
-    /// Consumers should treat `COLORINTERP` (including `Undefined`) as overriding the color
-    /// interpretation inferred from photometric and extra-sample tags.
+    /// GDAL color interpretation written by the last `role="colorinterp"` item, as stored
+    /// (for example `"Alpha"` or `"Undefined"`); `None` when there is none.
+    /// When present it replaces the interpretation inferred from photometric and extra-sample
+    /// tags. GDAL matches the value case-insensitively against its color interpretation names
+    /// (`"grey"` is accepted for gray). Any other value gives `Undefined`, and GDAL also reports the
+    /// value as the band metadata item `COLOR_INTERPRETATION`.
+    /// A plain `COLORINTERP` band tag is metadata and does not set this value.
+    #[inline]
+    pub fn color_interp(&self) -> Option<&str> {
+        self.color_interp.as_deref()
+    }
+
+    /// Ordinary `(name, value)` band metadata, in file order: default-domain items without one
+    /// of the GDAL roles `scale`, `offset`, `unittype`, `description` or `colorinterp`.
+    /// GDAL reports these as band metadata, keeping only the last value for a name (compared
+    /// ignoring ASCII case); duplicates are kept here.
     #[inline]
     pub fn metadata(&self) -> &[(String, String)] {
         &self.metadata
