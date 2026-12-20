@@ -5,7 +5,7 @@
 - Read a band's `role="colorinterp"` value from `Band::color_interp` (or `color_interp()`). It is no longer stored as a `COLORINTERP` entry in `Band::metadata`.
 - Treat `COLORINTERP` entries in `Band::metadata` as ordinary metadata. GDAL does not use them to set the color interpretation.
 - Expect items with roles other than `scale`, `offset`, `unittype`, `description` and `colorinterp` (for example `role="unit"`) in `Band::metadata`, as GDAL reports them.
-- Band roles in the `IMAGE_STRUCTURE` domain are ignored, as GDAL ignores them.
+- Band roles on items in the `IMAGE_STRUCTURE` domain are ignored unless the item is named `OVERVIEW_RESAMPLING` or `INTERLEAVE`, as in GDAL.
 - `RpcCoeffs` is now `pure_proj_sensor::RpcCoeffs`, re-exported at the same path with the same fields. Remove field-by-field copies between the two types.
 - `GcpPoly` converts into `pure_proj_sensor::GcpPoly` with `From` and `AsRef`.
 
